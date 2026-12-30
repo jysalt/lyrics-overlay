@@ -138,15 +138,16 @@ class PlaybackListenerService : NotificationListenerService() {
     }
 
     private fun pickBestController(controllers: List<MediaController>): MediaController? {
-        if (controllers.isEmpty()) return null
-        val playing = controllers.firstOrNull {
+        val musicControllers = controllers.filter { it.packageName in ALLOWED_MUSIC_PACKAGES }
+        if (musicControllers.isEmpty()) return null
+        val playing = musicControllers.firstOrNull {
             it.playbackState?.state == PlaybackState.STATE_PLAYING &&
                 !it.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE).isNullOrBlank()
         }
         if (playing != null) return playing
-        return controllers.firstOrNull {
+        return musicControllers.firstOrNull {
             !it.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE).isNullOrBlank()
-        } ?: controllers.firstOrNull()
+        } ?: musicControllers.firstOrNull()
     }
 
     private fun computePosition(state: PlaybackState?, durationMs: Long): Long {
@@ -169,6 +170,20 @@ class PlaybackListenerService : NotificationListenerService() {
 
     companion object {
         private const val POLL_INTERVAL_MS = 200L
+
+        private val ALLOWED_MUSIC_PACKAGES = setOf(
+            "com.google.android.apps.youtube.music", // YouTube Music
+            "com.spotify.music",                     // Spotify
+            "com.iloen.melon",                       // Melon
+            "com.ktmusic.geniemusic",                // Genie Music
+            "skplanet.musicmate",                    // FLO
+            "com.neowiz.android.bugs",               // Bugs
+            "com.apple.android.music",               // Apple Music
+            "com.sec.android.app.music",             // Samsung Music
+            "com.naver.vibe",                        // VIBE
+            "com.soundcloud.android",                // SoundCloud
+            "com.aspiro.tidal",                      // TIDAL
+        )
 
         private val _snapshot = MutableStateFlow(PlaybackSnapshot())
         val snapshot: StateFlow<PlaybackSnapshot> = _snapshot.asStateFlow()
