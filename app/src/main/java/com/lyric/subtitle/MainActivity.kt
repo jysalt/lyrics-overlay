@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -19,17 +20,23 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -50,6 +57,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -82,6 +90,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun LyricsControlScreen(
     settingsStore: SettingsStore,
@@ -96,7 +105,23 @@ private fun LyricsControlScreen(
 
     var apiKeyDraft by remember(settings.geminiApiKey) { mutableStateOf(settings.geminiApiKey) }
     var modelDraft by remember(settings.geminiModel) { mutableStateOf(settings.geminiModel) }
-    var statusMessage by remember { mutableStateOf("") }
+
+    val snackbarHostState = remember { SnackbarHostState() }
+    val snackbarJob = remember { mutableStateOf<Job?>(null) }
+
+    // Every action gives immediate feedback in two places so it can never be missed:
+    // a short Android Toast plus an auto-dismissing snackbar pinned to the bottom of the screen.
+    fun showFeedback(message: String) {
+        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+        snackbarHostState.currentSnackbarData?.dismiss()
+        snackbarJob.value?.cancel()
+        snackbarJob.value = scope.launch {
+            snackbarHostState.showSnackbar(
+                message = message,
+                duration = SnackbarDuration.Short,
+            )
+        }
+    }
 
     var hasOverlayPermission by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var hasNotificationListener by remember { mutableStateOf(isNotificationListenerEnabled(context)) }
@@ -111,236 +136,253 @@ private fun LyricsControlScreen(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         hasPostNotifications = granted
+        if (granted) {
+            showFeedback("알림 권한을 허용했어요.")
+        } else {
+            showFeedback("알림 권한이 거부됐어요. 잠금·종료 버튼이 보이지 않을 수 있어요.")
+        }
     }
 
     LaunchedEffect(Unit) {
         settingsStore.migrateLegacyModelIfNeeded()
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Text(
-            text = "실시간 가사 자막",
-            style = MaterialTheme.typography.headlineSmall,
-            fontWeight = FontWeight.Bold,
-        )
-        Text(
-            text = if (track.hasTrack) {
-                "재생 감지: ${track.title} — ${track.artist}"
-            } else {
-                "재생 중인 음악 대기 중"
-            },
-            style = MaterialTheme.typography.bodyMedium,
-            color = Color(0xFFB5BDC9),
-        )
+    Scaffold(
+        snackbarHost = {
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier.navigationBarsPadding(),
+            )
+        },
+        containerColor = MaterialTheme.colorScheme.background,
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = "실시간 가사 자막",
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold,
+            )
+            Text(
+                text = if (track.hasTrack) {
+                    "재생 감지: ${track.title} — ${track.artist}"
+                } else {
+                    "재생 중인 음악 대기 중"
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = Color(0xFFB5BDC9),
+            )
 
-        // 1. Permissions card
-        SectionCard(title = "필수 권한") {
-            PermissionRow(
-                label = "알림 접근 (재생 곡 감지)",
-                granted = hasNotificationListener,
-                onClick = {
-                    context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                    hasNotificationListener = isNotificationListenerEnabled(context)
-                },
-            )
-            PermissionRow(
-                label = "다른 앱 위에 표시 (자막 띠)",
-                granted = hasOverlayPermission,
-                onClick = {
-                    val intent = Intent(
-                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                        Uri.parse("package:${context.packageName}"),
-                    )
-                    context.startActivity(intent)
-                    hasOverlayPermission = Settings.canDrawOverlays(context)
-                },
-            )
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            // 1. Permissions card
+            SectionCard(title = "필수 권한") {
                 PermissionRow(
-                    label = "알림 게시 (잠금·종료 버튼)",
-                    granted = hasPostNotifications,
+                    label = "알림 접근 (재생 곡 감지)",
+                    granted = hasNotificationListener,
                     onClick = {
-                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                        hasNotificationListener = isNotificationListenerEnabled(context)
+                    },
+                )
+                PermissionRow(
+                    label = "다른 앱 위에 표시 (자막 띠)",
+                    granted = hasOverlayPermission,
+                    onClick = {
+                        val intent = Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:${context.packageName}"),
+                        )
+                        context.startActivity(intent)
+                        hasOverlayPermission = Settings.canDrawOverlays(context)
+                    },
+                )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    PermissionRow(
+                        label = "알림 게시 (잠금·종료 버튼)",
+                        granted = hasPostNotifications,
+                        onClick = {
+                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        },
+                    )
+                }
+                OutlinedButton(
+                    onClick = {
+                        val overlayOk = Settings.canDrawOverlays(context)
+                        val listenerOk = isNotificationListenerEnabled(context)
+                        val notifOk = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+                        hasOverlayPermission = overlayOk
+                        hasNotificationListener = listenerOk
+                        hasPostNotifications = notifOk
+                        when {
+                            !overlayOk -> showFeedback("'다른 앱 위에 표시' 권한이 아직 필요해요.")
+                            !listenerOk -> showFeedback("'알림 접근' 권한이 아직 필요해요.")
+                            !notifOk -> showFeedback("'알림 게시' 권한이 아직 필요해요.")
+                            else -> showFeedback("필요한 권한이 모두 허용됐어요.")
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("권한 상태 새로고침")
+                }
+            }
+
+            // 2. Service & Touch Lock
+            SectionCard(title = "자막 바 실행") {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            if (!Settings.canDrawOverlays(context)) {
+                                showFeedback("먼저 '다른 앱 위에 표시' 권한을 켜 주세요.")
+                                return@Button
+                            }
+                            val intent = Intent(context, OverlayLyricsService::class.java)
+                            ContextCompat.startForegroundService(context, intent)
+                            showFeedback("자막 서비스를 시작했어요.")
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(if (serviceRunning) "실행 중" else "자막 켜기")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            context.startService(
+                                Intent(context, OverlayLyricsService::class.java)
+                                    .setAction(OverlayLyricsService.ACTION_STOP)
+                            )
+                            showFeedback("자막 서비스를 껐어요.")
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("자막 끄기")
+                    }
+                }
+
+                ToggleRow(
+                    title = "터치 통과 (잠금)",
+                    subtitle = "켜면 아래 앱이 그대로 눌려요 (Android 정책상 투명도 최대 0.8 자동 적용)",
+                    checked = settings.touchLocked,
+                    onCheckedChange = { locked ->
+                        scope.launch { settingsStore.setTouchLocked(locked) }
+                    },
+                )
+                ToggleRow(
+                    title = "한글 발음 줄 표시",
+                    subtitle = "일본어·영어 곡 발음 1줄 추가",
+                    checked = settings.showPronunciation,
+                    onCheckedChange = { enabled ->
+                        scope.launch { settingsStore.setShowPronunciation(enabled) }
+                    },
+                )
+                ToggleRow(
+                    title = "일시정지 시 자동 숨김",
+                    subtitle = "음악을 멈추면 자막 띠도 숨겨져요",
+                    checked = settings.autoHideWhenPaused,
+                    onCheckedChange = { enabled ->
+                        scope.launch { settingsStore.setAutoHideWhenPaused(enabled) }
                     },
                 )
             }
-            OutlinedButton(
-                onClick = {
-                    hasOverlayPermission = Settings.canDrawOverlays(context)
-                    hasNotificationListener = isNotificationListenerEnabled(context)
-                    hasPostNotifications = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
-                        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-                },
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text("권한 상태 새로고침")
-            }
-        }
 
-        // 2. Service & Touch Lock
-        SectionCard(title = "자막 바 실행") {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = {
-                        if (!Settings.canDrawOverlays(context)) {
-                            statusMessage = "먼저 '다른 앱 위에 표시' 권한을 켜 주세요."
-                            return@Button
-                        }
-                        val intent = Intent(context, OverlayLyricsService::class.java)
-                        ContextCompat.startForegroundService(context, intent)
-                        statusMessage = "자막 서비스를 시작했어요."
-                    },
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text(if (serviceRunning) "실행 중" else "자막 켜기")
-                }
-                OutlinedButton(
-                    onClick = {
-                        context.startService(
-                            Intent(context, OverlayLyricsService::class.java)
-                                .setAction(OverlayLyricsService.ACTION_STOP)
+            // 3. Tone & Sync & Appearance
+            SectionCard(title = "번역 말투 · 싱크 · 모양") {
+                Text("번역 말투", style = MaterialTheme.typography.labelLarge)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ToneMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = settings.toneMode == mode,
+                            onClick = { scope.launch { settingsStore.setToneMode(mode) } },
+                            label = { Text(mode.label) },
                         )
-                        statusMessage = "자막 서비스를 껐어요."
-                    },
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text("자막 끄기")
+                    }
+                }
+
+                Text(
+                    "싱크 보정: ${String.format("%.1f", settings.syncOffsetMs / 1000f)}초",
+                    style = MaterialTheme.typography.labelLarge,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { scope.launch { settingsStore.adjustSyncOffsetMs(-500L) } },
+                        modifier = Modifier.weight(1f),
+                    ) { Text("-0.5s") }
+                    OutlinedButton(
+                        onClick = { scope.launch { settingsStore.resetSyncOffsetMs() } },
+                        modifier = Modifier.weight(1f),
+                    ) { Text("0초") }
+                    OutlinedButton(
+                        onClick = { scope.launch { settingsStore.adjustSyncOffsetMs(500L) } },
+                        modifier = Modifier.weight(1f),
+                    ) { Text("+0.5s") }
+                }
+
+                Text("글자 크기: ${settings.fontSizeSp.roundToInt()}sp", style = MaterialTheme.typography.labelLarge)
+                Slider(
+                    value = settings.fontSizeSp,
+                    onValueChange = { value -> scope.launch { settingsStore.setFontSizeSp(value) } },
+                    valueRange = 11f..28f,
+                )
+
+                Text("배경 불투명도: ${(settings.bgOpacity * 100).roundToInt()}%", style = MaterialTheme.typography.labelLarge)
+                Slider(
+                    value = settings.bgOpacity,
+                    onValueChange = { value -> scope.launch { settingsStore.setBgOpacity(value) } },
+                    valueRange = 0.35f..1.0f,
+                )
+            }
+
+            // 4. Gemini API settings
+            SectionCard(title = "Gemini 구어체 번역 설정") {
+                OutlinedTextField(
+                    value = apiKeyDraft,
+                    onValueChange = { apiKeyDraft = it },
+                    label = { Text("Gemini API 키 (기기 내부에만 저장)") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = modelDraft,
+                    onValueChange = { modelDraft = it },
+                    label = { Text("모델명 (기본: ${SettingsStore.DEFAULT_MODEL})") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            scope.launch {
+                                settingsStore.setGeminiApiKey(apiKeyDraft)
+                                settingsStore.setGeminiModel(modelDraft)
+                                modelDraft = SettingsStore.migrateModel(modelDraft)
+                                showFeedback("API 설정을 저장했어요.")
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("설정 저장")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                val deleted = repository.clearCache()
+                                showFeedback("가사 캐시 ${deleted}개를 비웠어요.")
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("캐시 비우기")
+                    }
                 }
             }
 
-            ToggleRow(
-                title = "터치 통과 (잠금)",
-                subtitle = "켜면 아래 앱이 그대로 눌려요 (Android 정책상 투명도 최대 0.8 자동 적용)",
-                checked = settings.touchLocked,
-                onCheckedChange = { locked ->
-                    scope.launch { settingsStore.setTouchLocked(locked) }
-                },
-            )
-            ToggleRow(
-                title = "한글 발음 줄 표시",
-                subtitle = "일본어·영어 곡 발음 1줄 추가",
-                checked = settings.showPronunciation,
-                onCheckedChange = { enabled ->
-                    scope.launch { settingsStore.setShowPronunciation(enabled) }
-                },
-            )
-            ToggleRow(
-                title = "일시정지 시 자동 숨김",
-                subtitle = "음악을 멈추면 자막 띠도 숨겨져요",
-                checked = settings.autoHideWhenPaused,
-                onCheckedChange = { enabled ->
-                    scope.launch { settingsStore.setAutoHideWhenPaused(enabled) }
-                },
-            )
+            Spacer(modifier = Modifier.height(24.dp))
         }
-
-        // 3. Tone & Sync & Appearance
-        SectionCard(title = "번역 말투 · 싱크 · 모양") {
-            Text("번역 말투", style = MaterialTheme.typography.labelLarge)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ToneMode.entries.forEach { mode ->
-                    FilterChip(
-                        selected = settings.toneMode == mode,
-                        onClick = { scope.launch { settingsStore.setToneMode(mode) } },
-                        label = { Text(mode.label) },
-                    )
-                }
-            }
-
-            Text(
-                "싱크 보정: ${String.format("%.1f", settings.syncOffsetMs / 1000f)}초",
-                style = MaterialTheme.typography.labelLarge,
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(
-                    onClick = { scope.launch { settingsStore.adjustSyncOffsetMs(-500L) } },
-                    modifier = Modifier.weight(1f),
-                ) { Text("-0.5s") }
-                OutlinedButton(
-                    onClick = { scope.launch { settingsStore.resetSyncOffsetMs() } },
-                    modifier = Modifier.weight(1f),
-                ) { Text("0초") }
-                OutlinedButton(
-                    onClick = { scope.launch { settingsStore.adjustSyncOffsetMs(500L) } },
-                    modifier = Modifier.weight(1f),
-                ) { Text("+0.5s") }
-            }
-
-            Text("글자 크기: ${settings.fontSizeSp.roundToInt()}sp", style = MaterialTheme.typography.labelLarge)
-            Slider(
-                value = settings.fontSizeSp,
-                onValueChange = { value -> scope.launch { settingsStore.setFontSizeSp(value) } },
-                valueRange = 11f..28f,
-            )
-
-            Text("배경 불투명도: ${(settings.bgOpacity * 100).roundToInt()}%", style = MaterialTheme.typography.labelLarge)
-            Slider(
-                value = settings.bgOpacity,
-                onValueChange = { value -> scope.launch { settingsStore.setBgOpacity(value) } },
-                valueRange = 0.35f..1.0f,
-            )
-        }
-
-        // 4. Gemini API settings
-        SectionCard(title = "Gemini 구어체 번역 설정") {
-            OutlinedTextField(
-                value = apiKeyDraft,
-                onValueChange = { apiKeyDraft = it },
-                label = { Text("Gemini API 키 (기기 내부에만 저장)") },
-                visualTransformation = PasswordVisualTransformation(),
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            OutlinedTextField(
-                value = modelDraft,
-                onValueChange = { modelDraft = it },
-                label = { Text("모델명 (기본: ${SettingsStore.DEFAULT_MODEL})") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = {
-                        scope.launch {
-                            settingsStore.setGeminiApiKey(apiKeyDraft)
-                            settingsStore.setGeminiModel(modelDraft)
-                            modelDraft = SettingsStore.migrateModel(modelDraft)
-                            statusMessage = "API 설정을 저장했어요."
-                        }
-                    },
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text("설정 저장")
-                }
-                OutlinedButton(
-                    onClick = {
-                        scope.launch {
-                            val deleted = repository.clearCache()
-                            statusMessage = "가사 캐시 ${deleted}개를 비웠어요."
-                        }
-                    },
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text("캐시 비우기")
-                }
-            }
-        }
-
-        if (statusMessage.isNotBlank()) {
-            Text(
-                text = statusMessage,
-                style = MaterialTheme.typography.bodySmall,
-                color = Color(0xFF9AD0FF),
-            )
-        }
-
-        Spacer(modifier = Modifier.height(24.dp))
     }
 }
 

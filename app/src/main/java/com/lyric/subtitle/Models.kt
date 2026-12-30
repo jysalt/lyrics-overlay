@@ -48,4 +48,5 @@ data class ResolvedLyrics(
     val songKey: String,
     val lines: List<LyricLine>,
     val statusNote: String = "",
+    val translationPending: Boolean = false,
 )

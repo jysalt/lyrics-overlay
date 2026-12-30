@@ -35,6 +35,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class OverlayLyricsService : Service() {
 
@@ -53,6 +54,7 @@ class OverlayLyricsService : Service() {
     private var currentSongKey = ""
     private var currentLines: List<LyricLine> = emptyList()
     private var currentNote = ""
+    private var currentTranslationPending = false
     private var fetchJob: Job? = null
     private var lastLoadedSignature = ""
 
@@ -127,13 +129,29 @@ class OverlayLyricsService : Service() {
                     currentSongKey = track.songKey
                     currentLines = emptyList()
                     currentNote = "가사 찾는 중…"
+                    currentTranslationPending = false
                     fetchJob?.cancel()
                     fetchJob = scope.launch {
-                        val resolved = repository.loadLyrics(track, settings)
-                        if (resolved.songKey == currentSongKey) {
-                            currentLines = resolved.lines
-                            currentNote = resolved.statusNote
-                            renderCurrentLine(track)
+                        val resolved = repository.loadLyricsProgressive(track, settings) { raw ->
+                            // Step 1: synced original lyrics arrived from LRCLIB — paint them right away.
+                            withContext(Dispatchers.Main.immediate) {
+                                if (raw.songKey == currentSongKey) {
+                                    currentLines = raw.lines
+                                    currentNote = raw.statusNote
+                                    currentTranslationPending = raw.translationPending
+                                    renderCurrentLine(PlaybackListenerService.snapshot.value)
+                                }
+                            }
+                        }
+                        // Step 2: Gemini translation finished (or failed) — use the LIVE playback snapshot,
+                        // never the stale `track` captured before the network call.
+                        withContext(Dispatchers.Main.immediate) {
+                            if (resolved.songKey == currentSongKey) {
+                                currentLines = resolved.lines
+                                currentNote = resolved.statusNote
+                                currentTranslationPending = resolved.translationPending
+                                renderCurrentLine(PlaybackListenerService.snapshot.value)
+                            }
                         }
                     }
                 }
@@ -282,6 +300,7 @@ class OverlayLyricsService : Service() {
         if (currentLines.isEmpty()) {
             line1.text = track.title
             linePron.visibility = View.GONE
+            line2.alpha = 1f
             line2.text = currentNote.ifBlank { "싱크 가사 대기 중…" }
             line2.visibility = View.VISIBLE
             return
@@ -292,6 +311,7 @@ class OverlayLyricsService : Service() {
         if (idx < 0) {
             line1.text = "♪ ${track.title}"
             linePron.visibility = View.GONE
+            line2.alpha = 1f
             line2.text = track.artist
             line2.visibility = if (track.artist.isNotBlank()) View.VISIBLE else View.GONE
             return
@@ -309,8 +329,15 @@ class OverlayLyricsService : Service() {
 
         if (active.ko.isNotBlank()) {
             line2.text = active.ko
+            line2.alpha = 1f
+            line2.visibility = View.VISIBLE
+        } else if (currentTranslationPending) {
+            // Keep the synced original on the primary line; show only a small hint below.
+            line2.text = "번역 중…"
+            line2.alpha = 0.55f
             line2.visibility = View.VISIBLE
         } else {
+            line2.alpha = 1f
             line2.visibility = View.GONE
         }
     }

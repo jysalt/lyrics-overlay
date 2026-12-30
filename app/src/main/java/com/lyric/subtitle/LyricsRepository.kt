@@ -28,17 +28,31 @@ class LyricsRepository(private val context: Context) {
     suspend fun loadLyrics(
         track: PlaybackSnapshot,
         settings: OverlaySettings,
+    ): ResolvedLyrics = loadLyricsProgressive(track, settings) { }
+
+    /**
+     * Two-step loader:
+     *  1. If the full (translated) cache exists -> return immediately.
+     *  2. Otherwise fetch LRCLIB synced LRC, parse it, and invoke [onRawReady] right away
+     *     so the overlay can show synced original lyrics without waiting for Gemini.
+     *  3. Translate with Gemini once (blocking the returned value only), then cache and return.
+     */
+    suspend fun loadLyricsProgressive(
+        track: PlaybackSnapshot,
+        settings: OverlaySettings,
+        onRawReady: suspend (ResolvedLyrics) -> Unit,
     ): ResolvedLyrics = withContext(Dispatchers.IO) {
         val cleanTitle = cleanTrackTitle(track.title)
         val cleanArtist = cleanArtistName(track.artist)
         val model = SettingsStore.migrateModel(settings.geminiModel)
+        val canTranslate = settings.geminiApiKey.isNotBlank()
         val cacheKey = buildCacheKey(
             title = cleanTitle,
             artist = cleanArtist,
             durationSec = track.durationMs / 1000,
             tone = settings.toneMode.key,
             showPron = settings.showPronunciation,
-            hasKey = settings.geminiApiKey.isNotBlank(),
+            hasKey = canTranslate,
             model = model,
         )
 
@@ -62,7 +76,19 @@ class LyricsRepository(private val context: Context) {
             )
         }
 
-        val finalLines = if (settings.geminiApiKey.isNotBlank()) {
+        if (canTranslate) {
+            // Show synced originals immediately; translation is still running in the background.
+            onRawReady(
+                ResolvedLyrics(
+                    songKey = track.songKey,
+                    lines = baseLines,
+                    statusNote = "원문 표시 중 (번역 중…)",
+                    translationPending = true,
+                )
+            )
+        }
+
+        val finalLines = if (canTranslate) {
             translateWithGeminiFallback(
                 lines = baseLines,
                 title = cleanTitle,
@@ -76,13 +102,18 @@ class LyricsRepository(private val context: Context) {
             baseLines
         }
 
-        writeCache(cacheKey, finalLines)
+        val translated = finalLines.any { it.ko.isNotBlank() }
+        // Only cache successful translations (or the no-API-key raw result); a transient Gemini
+        // failure should be retried on the next load instead of being cached as final.
+        if (translated || !canTranslate) {
+            writeCache(cacheKey, finalLines)
+        }
         val note = when {
-            settings.geminiApiKey.isBlank() -> "원문 (Gemini API 키 미설정)"
-            finalLines.any { it.ko.isNotBlank() } -> "번역 완료"
+            !canTranslate -> "원문 (Gemini API 키 미설정)"
+            translated -> "번역 완료"
             else -> "번역 실패 (원문 표시)"
         }
-        ResolvedLyrics(track.songKey, finalLines, note)
+        ResolvedLyrics(track.songKey, finalLines, note, translationPending = false)
     }
 
     suspend fun clearCache(): Int = withContext(Dispatchers.IO) {

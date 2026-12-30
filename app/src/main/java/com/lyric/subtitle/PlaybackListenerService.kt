@@ -24,6 +24,9 @@ class PlaybackListenerService : NotificationListenerService() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
+    private var activeController: MediaController? = null
+    private var controllerCallback: MediaController.Callback? = null
+
     override fun onListenerConnected() {
         super.onListenerConnected()
         _listenerConnected.value = true
@@ -31,13 +34,14 @@ class PlaybackListenerService : NotificationListenerService() {
         scope.launch {
             while (isActive) {
                 pollActiveSession()
-                delay(350L)
+                delay(POLL_INTERVAL_MS)
             }
         }
     }
 
     override fun onListenerDisconnected() {
         _listenerConnected.value = false
+        detachControllerCallback()
         super.onListenerDisconnected()
     }
 
@@ -51,8 +55,43 @@ class PlaybackListenerService : NotificationListenerService() {
 
     override fun onDestroy() {
         _listenerConnected.value = false
+        detachControllerCallback()
         scope.cancel()
         super.onDestroy()
+    }
+
+    private fun attachControllerCallback(controller: MediaController) {
+        val existing = activeController
+        if (existing != null && existing.sessionToken == controller.sessionToken) return
+        detachControllerCallback()
+
+        val callback = object : MediaController.Callback() {
+            override fun onPlaybackStateChanged(state: PlaybackState?) {
+                pollActiveSession()
+            }
+
+            override fun onMetadataChanged(metadata: MediaMetadata?) {
+                pollActiveSession()
+            }
+
+            override fun onSessionDestroyed() {
+                detachControllerCallback()
+                pollActiveSession()
+            }
+        }
+        runCatching { controller.registerCallback(callback) }
+        activeController = controller
+        controllerCallback = callback
+    }
+
+    private fun detachControllerCallback() {
+        val controller = activeController
+        val callback = controllerCallback
+        if (controller != null && callback != null) {
+            runCatching { controller.unregisterCallback(callback) }
+        }
+        activeController = null
+        controllerCallback = null
     }
 
     private fun pollActiveSession() {
@@ -65,9 +104,12 @@ class PlaybackListenerService : NotificationListenerService() {
 
         val chosen = pickBestController(controllers)
         if (chosen == null) {
+            detachControllerCallback()
             _snapshot.value = PlaybackSnapshot(updatedAtMs = System.currentTimeMillis())
             return
         }
+
+        attachControllerCallback(chosen)
 
         val metadata = chosen.metadata
         val state = chosen.playbackState
@@ -81,7 +123,7 @@ class PlaybackListenerService : NotificationListenerService() {
         val durationMs = (metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L).coerceAtLeast(0L)
 
         val isPlaying = state?.state == PlaybackState.STATE_PLAYING
-        val estimatedPosMs = computePosition(state)
+        val estimatedPosMs = computePosition(state, durationMs)
 
         _snapshot.value = PlaybackSnapshot(
             title = title,
@@ -107,18 +149,27 @@ class PlaybackListenerService : NotificationListenerService() {
         } ?: controllers.firstOrNull()
     }
 
-    private fun computePosition(state: PlaybackState?): Long {
+    private fun computePosition(state: PlaybackState?, durationMs: Long): Long {
         if (state == null) return 0L
-        val base = state.position.coerceAtLeast(0L)
-        return if (state.state == PlaybackState.STATE_PLAYING) {
-            val delta = (SystemClock.elapsedRealtime() - state.lastPositionUpdateTime).coerceAtLeast(0L)
-            (base + (delta * state.playbackSpeed).toLong()).coerceAtLeast(0L)
-        } else {
-            base
+        val base = state.position.coerceAtLeast(0L).let {
+            if (durationMs > 0L) it.coerceAtMost(durationMs) else it
         }
+        if (state.state != PlaybackState.STATE_PLAYING) return base
+
+        val lastUpdate = state.lastPositionUpdateTime
+        val now = SystemClock.elapsedRealtime()
+        // Some apps report 0 or a bogus future timestamp; extrapolating from it would jump ahead.
+        if (lastUpdate <= 0L || lastUpdate > now) return base
+
+        val speed = if (state.playbackSpeed > 0f) state.playbackSpeed else 1f
+        val delta = (now - lastUpdate).coerceAtLeast(0L)
+        val pos = base + (delta * speed).toLong()
+        return if (durationMs > 0L) pos.coerceIn(0L, durationMs) else pos.coerceAtLeast(0L)
     }
 
     companion object {
+        private const val POLL_INTERVAL_MS = 200L
+
         private val _snapshot = MutableStateFlow(PlaybackSnapshot())
         val snapshot: StateFlow<PlaybackSnapshot> = _snapshot.asStateFlow()
 
