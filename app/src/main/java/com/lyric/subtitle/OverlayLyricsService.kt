@@ -420,7 +420,7 @@ class OverlayLyricsService : Service() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_media_play)
-            .setContentTitle("실시간 가사 자막 실행 중")
+            .setContentTitle("반디가사 실행 중")
             .setContentText(statusText)
             .setOngoing(true)
             .setContentIntent(openIntent)
@@ -434,7 +434,7 @@ class OverlayLyricsService : Service() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "실시간 가사 자막 컨트롤",
+            "반디가사 컨트롤",
             NotificationManager.IMPORTANCE_LOW,
         )
         nm.createNotificationChannel(channel)
