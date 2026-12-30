@@ -1,0 +1,408 @@
+package com.lyric.subtitle
+
+import android.Manifest
+import android.content.ComponentName
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
+
+class MainActivity : ComponentActivity() {
+
+    private lateinit var settingsStore: SettingsStore
+    private lateinit var repository: LyricsRepository
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        settingsStore = SettingsStore(this)
+        repository = LyricsRepository(this)
+
+        setContent {
+            MaterialTheme(
+                colorScheme = darkColorScheme(
+                    background = Color(0xFF0E1014),
+                    surface = Color(0xFF171A21),
+                    primary = Color(0xFF6EA8FE),
+                )
+            ) {
+                Surface(modifier = Modifier.fillMaxSize()) {
+                    LyricsControlScreen(
+                        settingsStore = settingsStore,
+                        repository = repository,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LyricsControlScreen(
+    settingsStore: SettingsStore,
+    repository: LyricsRepository,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle(initialValue = OverlaySettings())
+    val track by PlaybackListenerService.snapshot.collectAsStateWithLifecycle()
+    val serviceRunning by OverlayLyricsService.isRunning.collectAsStateWithLifecycle()
+
+    var apiKeyDraft by remember(settings.geminiApiKey) { mutableStateOf(settings.geminiApiKey) }
+    var modelDraft by remember(settings.geminiModel) { mutableStateOf(settings.geminiModel) }
+    var statusMessage by remember { mutableStateOf("") }
+
+    var hasOverlayPermission by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+    var hasNotificationListener by remember { mutableStateOf(isNotificationListenerEnabled(context)) }
+    var hasPostNotifications by remember {
+        mutableStateOf(
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasPostNotifications = granted
+    }
+
+    LaunchedEffect(Unit) {
+        settingsStore.migrateLegacyModelIfNeeded()
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(
+            text = "실시간 가사 자막",
+            style = MaterialTheme.typography.headlineSmall,
+            fontWeight = FontWeight.Bold,
+        )
+        Text(
+            text = if (track.hasTrack) {
+                "재생 감지: ${track.title} — ${track.artist}"
+            } else {
+                "재생 중인 음악 대기 중"
+            },
+            style = MaterialTheme.typography.bodyMedium,
+            color = Color(0xFFB5BDC9),
+        )
+
+        // 1. Permissions card
+        SectionCard(title = "필수 권한") {
+            PermissionRow(
+                label = "알림 접근 (재생 곡 감지)",
+                granted = hasNotificationListener,
+                onClick = {
+                    context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                    hasNotificationListener = isNotificationListenerEnabled(context)
+                },
+            )
+            PermissionRow(
+                label = "다른 앱 위에 표시 (자막 띠)",
+                granted = hasOverlayPermission,
+                onClick = {
+                    val intent = Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:${context.packageName}"),
+                    )
+                    context.startActivity(intent)
+                    hasOverlayPermission = Settings.canDrawOverlays(context)
+                },
+            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                PermissionRow(
+                    label = "알림 게시 (잠금·종료 버튼)",
+                    granted = hasPostNotifications,
+                    onClick = {
+                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    },
+                )
+            }
+            OutlinedButton(
+                onClick = {
+                    hasOverlayPermission = Settings.canDrawOverlays(context)
+                    hasNotificationListener = isNotificationListenerEnabled(context)
+                    hasPostNotifications = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("권한 상태 새로고침")
+            }
+        }
+
+        // 2. Service & Touch Lock
+        SectionCard(title = "자막 바 실행") {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = {
+                        if (!Settings.canDrawOverlays(context)) {
+                            statusMessage = "먼저 '다른 앱 위에 표시' 권한을 켜 주세요."
+                            return@Button
+                        }
+                        val intent = Intent(context, OverlayLyricsService::class.java)
+                        ContextCompat.startForegroundService(context, intent)
+                        statusMessage = "자막 서비스를 시작했어요."
+                    },
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(if (serviceRunning) "실행 중" else "자막 켜기")
+                }
+                OutlinedButton(
+                    onClick = {
+                        context.startService(
+                            Intent(context, OverlayLyricsService::class.java)
+                                .setAction(OverlayLyricsService.ACTION_STOP)
+                        )
+                        statusMessage = "자막 서비스를 껐어요."
+                    },
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("자막 끄기")
+                }
+            }
+
+            ToggleRow(
+                title = "터치 통과 (잠금)",
+                subtitle = "켜면 아래 앱이 그대로 눌려요 (Android 정책상 투명도 최대 0.8 자동 적용)",
+                checked = settings.touchLocked,
+                onCheckedChange = { locked ->
+                    scope.launch { settingsStore.setTouchLocked(locked) }
+                },
+            )
+            ToggleRow(
+                title = "한글 발음 줄 표시",
+                subtitle = "일본어·영어 곡 발음 1줄 추가",
+                checked = settings.showPronunciation,
+                onCheckedChange = { enabled ->
+                    scope.launch { settingsStore.setShowPronunciation(enabled) }
+                },
+            )
+            ToggleRow(
+                title = "일시정지 시 자동 숨김",
+                subtitle = "음악을 멈추면 자막 띠도 숨겨져요",
+                checked = settings.autoHideWhenPaused,
+                onCheckedChange = { enabled ->
+                    scope.launch { settingsStore.setAutoHideWhenPaused(enabled) }
+                },
+            )
+        }
+
+        // 3. Tone & Sync & Appearance
+        SectionCard(title = "번역 말투 · 싱크 · 모양") {
+            Text("번역 말투", style = MaterialTheme.typography.labelLarge)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ToneMode.entries.forEach { mode ->
+                    FilterChip(
+                        selected = settings.toneMode == mode,
+                        onClick = { scope.launch { settingsStore.setToneMode(mode) } },
+                        label = { Text(mode.label) },
+                    )
+                }
+            }
+
+            Text(
+                "싱크 보정: ${String.format("%.1f", settings.syncOffsetMs / 1000f)}초",
+                style = MaterialTheme.typography.labelLarge,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = { scope.launch { settingsStore.adjustSyncOffsetMs(-500L) } },
+                    modifier = Modifier.weight(1f),
+                ) { Text("-0.5s") }
+                OutlinedButton(
+                    onClick = { scope.launch { settingsStore.resetSyncOffsetMs() } },
+                    modifier = Modifier.weight(1f),
+                ) { Text("0초") }
+                OutlinedButton(
+                    onClick = { scope.launch { settingsStore.adjustSyncOffsetMs(500L) } },
+                    modifier = Modifier.weight(1f),
+                ) { Text("+0.5s") }
+            }
+
+            Text("글자 크기: ${settings.fontSizeSp.roundToInt()}sp", style = MaterialTheme.typography.labelLarge)
+            Slider(
+                value = settings.fontSizeSp,
+                onValueChange = { value -> scope.launch { settingsStore.setFontSizeSp(value) } },
+                valueRange = 11f..28f,
+            )
+
+            Text("배경 불투명도: ${(settings.bgOpacity * 100).roundToInt()}%", style = MaterialTheme.typography.labelLarge)
+            Slider(
+                value = settings.bgOpacity,
+                onValueChange = { value -> scope.launch { settingsStore.setBgOpacity(value) } },
+                valueRange = 0.35f..1.0f,
+            )
+        }
+
+        // 4. Gemini API settings
+        SectionCard(title = "Gemini 구어체 번역 설정") {
+            OutlinedTextField(
+                value = apiKeyDraft,
+                onValueChange = { apiKeyDraft = it },
+                label = { Text("Gemini API 키 (기기 내부에만 저장)") },
+                visualTransformation = PasswordVisualTransformation(),
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = modelDraft,
+                onValueChange = { modelDraft = it },
+                label = { Text("모델명 (기본: ${SettingsStore.DEFAULT_MODEL})") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = {
+                        scope.launch {
+                            settingsStore.setGeminiApiKey(apiKeyDraft)
+                            settingsStore.setGeminiModel(modelDraft)
+                            modelDraft = SettingsStore.migrateModel(modelDraft)
+                            statusMessage = "API 설정을 저장했어요."
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("설정 저장")
+                }
+                OutlinedButton(
+                    onClick = {
+                        scope.launch {
+                            val deleted = repository.clearCache()
+                            statusMessage = "가사 캐시 ${deleted}개를 비웠어요."
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("캐시 비우기")
+                }
+            }
+        }
+
+        if (statusMessage.isNotBlank()) {
+            Text(
+                text = statusMessage,
+                style = MaterialTheme.typography.bodySmall,
+                color = Color(0xFF9AD0FF),
+            )
+        }
+
+        Spacer(modifier = Modifier.height(24.dp))
+    }
+}
+
+@Composable
+private fun SectionCard(title: String, content: @Composable () -> Unit) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF171A21)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            content()
+        }
+    }
+}
+
+@Composable
+private fun PermissionRow(label: String, granted: Boolean, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(label, style = MaterialTheme.typography.bodyMedium)
+            Text(
+                if (granted) "허용됨" else "설정 필요",
+                style = MaterialTheme.typography.bodySmall,
+                color = if (granted) Color(0xFF6DD47E) else Color(0xFFFFB86C),
+            )
+        }
+        OutlinedButton(onClick = onClick) {
+            Text(if (granted) "확인" else "열기")
+        }
+    }
+}
+
+@Composable
+private fun ToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyMedium)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = Color(0xFF9AA4B0))
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+private fun isNotificationListenerEnabled(context: android.content.Context): Boolean {
+    val flat = Settings.Secure.getString(context.contentResolver, "enabled_notification_listeners") ?: return false
+    val target = ComponentName(context, PlaybackListenerService::class.java).flattenToString()
+    return flat.split(':').any { it.equals(target, ignoreCase = true) }
+}

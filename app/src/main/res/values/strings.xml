@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">실시간 가사 자막</string>
+    <string name="notification_listener_label">실시간 가사 음악 감지</string>
+</resources>
