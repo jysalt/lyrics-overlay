@@ -47,6 +47,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -57,6 +58,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -152,6 +156,20 @@ private fun LyricsControlScreen(
 
     LaunchedEffect(Unit) {
         settingsStore.migrateLegacyModelIfNeeded()
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasOverlayPermission = Settings.canDrawOverlays(context)
+                hasNotificationListener = isNotificationListenerEnabled(context)
+                hasPostNotifications = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     Scaffold(
@@ -328,18 +346,31 @@ private fun LyricsControlScreen(
                     ) { Text("+0.5s") }
                 }
 
-                Text("글자 크기: ${settings.fontSizeSp.roundToInt()}sp", style = MaterialTheme.typography.labelLarge)
+                var fontSizeDraft by remember(settings.fontSizeSp) { mutableStateOf(settings.fontSizeSp) }
+                Text("글자 크기: ${fontSizeDraft.roundToInt()}sp", style = MaterialTheme.typography.labelLarge)
                 Slider(
-                    value = settings.fontSizeSp,
-                    onValueChange = { value -> scope.launch { settingsStore.setFontSizeSp(value) } },
+                    value = fontSizeDraft,
+                    onValueChange = { fontSizeDraft = it },
+                    onValueChangeFinished = { scope.launch { settingsStore.setFontSizeSp(fontSizeDraft) } },
                     valueRange = 11f..28f,
                 )
 
-                Text("배경 불투명도: ${(settings.bgOpacity * 100).roundToInt()}%", style = MaterialTheme.typography.labelLarge)
+                var bgOpacityDraft by remember(settings.bgOpacity) { mutableStateOf(settings.bgOpacity) }
+                Text("배경 불투명도: ${(bgOpacityDraft * 100).roundToInt()}%", style = MaterialTheme.typography.labelLarge)
                 Slider(
-                    value = settings.bgOpacity,
-                    onValueChange = { value -> scope.launch { settingsStore.setBgOpacity(value) } },
+                    value = bgOpacityDraft,
+                    onValueChange = { bgOpacityDraft = it },
+                    onValueChangeFinished = { scope.launch { settingsStore.setBgOpacity(bgOpacityDraft) } },
                     valueRange = 0.35f..1.0f,
+                )
+
+                var textOpacityDraft by remember(settings.textOpacity) { mutableStateOf(settings.textOpacity) }
+                Text("글자 불투명도: ${(textOpacityDraft * 100).roundToInt()}%", style = MaterialTheme.typography.labelLarge)
+                Slider(
+                    value = textOpacityDraft,
+                    onValueChange = { textOpacityDraft = it },
+                    onValueChangeFinished = { scope.launch { settingsStore.setTextOpacity(textOpacityDraft) } },
+                    valueRange = 0.4f..1.0f,
                 )
             }
 

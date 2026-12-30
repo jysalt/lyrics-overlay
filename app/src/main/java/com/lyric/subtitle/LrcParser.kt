@@ -3,11 +3,18 @@ package com.lyric.subtitle
 object LrcParser {
     private val TIMESTAMP_REGEX = Regex("""\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?]""")
     private val META_TAG_REGEX = Regex("""^\[(ti|ar|al|by|offset|length|re|ve):.*]$""", RegexOption.IGNORE_CASE)
+    private val OFFSET_REGEX = Regex("""^\[offset:\s*([+-]?\d+)\s*]$""", RegexOption.IGNORE_CASE)
 
     fun parse(rawLrc: String): List<LyricLine> {
+        // [offset:+ms] means lyrics should appear that much earlier, so subtract it below.
+        var offsetMs = 0L
         val pairs = mutableListOf<Pair<Long, String>>()
         for (rawLine in rawLrc.lineSequence()) {
             val trimmed = rawLine.trim()
+            OFFSET_REGEX.matchEntire(trimmed)?.let {
+                offsetMs = it.groupValues[1].toLongOrNull() ?: 0L
+                return@let
+            }
             if (trimmed.isEmpty() || META_TAG_REGEX.matches(trimmed)) continue
 
             val matches = TIMESTAMP_REGEX.findAll(trimmed).toList()
@@ -26,7 +33,7 @@ object LrcParser {
                     2 -> (fracRaw.toLongOrNull() ?: 0L) * 10L
                     else -> fracRaw.take(3).toLongOrNull() ?: 0L
                 }
-                val timeMs = (min * 60_000L) + (sec * 1_000L) + fracMs
+                val timeMs = ((min * 60_000L) + (sec * 1_000L) + fracMs - offsetMs).coerceAtLeast(0L)
                 pairs += timeMs to text
             }
         }

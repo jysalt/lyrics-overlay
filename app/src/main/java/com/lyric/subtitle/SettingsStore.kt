@@ -24,6 +24,7 @@ data class OverlaySettings(
     val autoHideWhenPaused: Boolean = true,
     val fontSizeSp: Float = 16f,
     val bgOpacity: Float = 0.88f,
+    val textOpacity: Float = 1.0f,
     val syncOffsetMs: Long = 0L,
     val overlayX: Int = 0,
     val overlayY: Int = 1200,
@@ -43,6 +44,7 @@ class SettingsStore(private val context: Context) {
             autoHideWhenPaused = prefs[KEY_AUTO_HIDE] ?: true,
             fontSizeSp = (prefs[KEY_FONT_SIZE_SP] ?: 16f).coerceIn(11f, 28f),
             bgOpacity = (prefs[KEY_BG_OPACITY] ?: 0.88f).coerceIn(0.35f, 1.0f),
+            textOpacity = (prefs[KEY_TEXT_OPACITY] ?: 1.0f).coerceIn(0.4f, 1.0f),
             syncOffsetMs = (prefs[KEY_SYNC_OFFSET_MS] ?: 0L).coerceIn(-10_000L, 10_000L),
             overlayX = prefs[KEY_OVERLAY_X] ?: 0,
             overlayY = prefs[KEY_OVERLAY_Y] ?: 1200,
@@ -92,6 +94,10 @@ class SettingsStore(private val context: Context) {
         context.dataStore.edit { it[KEY_BG_OPACITY] = opacity.coerceIn(0.35f, 1.0f) }
     }
 
+    suspend fun setTextOpacity(opacity: Float) {
+        context.dataStore.edit { it[KEY_TEXT_OPACITY] = opacity.coerceIn(0.4f, 1.0f) }
+    }
+
     suspend fun adjustSyncOffsetMs(deltaMs: Long) {
         context.dataStore.edit { prefs ->
             val next = ((prefs[KEY_SYNC_OFFSET_MS] ?: 0L) + deltaMs).coerceIn(-10_000L, 10_000L)
@@ -131,6 +137,7 @@ class SettingsStore(private val context: Context) {
         private val KEY_AUTO_HIDE = booleanPreferencesKey("auto_hide_when_paused")
         private val KEY_FONT_SIZE_SP = floatPreferencesKey("font_size_sp")
         private val KEY_BG_OPACITY = floatPreferencesKey("bg_opacity")
+        private val KEY_TEXT_OPACITY = floatPreferencesKey("text_opacity")
         private val KEY_SYNC_OFFSET_MS = longPreferencesKey("sync_offset_ms")
         private val KEY_OVERLAY_X = intPreferencesKey("overlay_x")
         private val KEY_OVERLAY_Y = intPreferencesKey("overlay_y")

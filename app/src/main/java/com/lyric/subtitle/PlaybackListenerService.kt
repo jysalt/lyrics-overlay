@@ -12,6 +12,7 @@ import android.service.notification.StatusBarNotification
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -24,6 +25,7 @@ class PlaybackListenerService : NotificationListenerService() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
+    private var pollJob: Job? = null
     private var activeController: MediaController? = null
     private var controllerCallback: MediaController.Callback? = null
 
@@ -31,16 +33,21 @@ class PlaybackListenerService : NotificationListenerService() {
         super.onListenerConnected()
         _listenerConnected.value = true
         pollActiveSession()
-        scope.launch {
-            while (isActive) {
-                pollActiveSession()
-                delay(POLL_INTERVAL_MS)
+        // onListenerConnected can fire again after a rebind; never run two poll loops.
+        if (pollJob?.isActive != true) {
+            pollJob = scope.launch {
+                while (isActive) {
+                    pollActiveSession()
+                    delay(POLL_INTERVAL_MS)
+                }
             }
         }
     }
 
     override fun onListenerDisconnected() {
         _listenerConnected.value = false
+        pollJob?.cancel()
+        pollJob = null
         detachControllerCallback()
         super.onListenerDisconnected()
     }
@@ -105,7 +112,7 @@ class PlaybackListenerService : NotificationListenerService() {
         val chosen = pickBestController(controllers)
         if (chosen == null) {
             detachControllerCallback()
-            _snapshot.value = PlaybackSnapshot(updatedAtMs = System.currentTimeMillis())
+            publishSnapshot(PlaybackSnapshot())
             return
         }
 
@@ -125,7 +132,7 @@ class PlaybackListenerService : NotificationListenerService() {
         val isPlaying = state?.state == PlaybackState.STATE_PLAYING
         val estimatedPosMs = computePosition(state, durationMs)
 
-        _snapshot.value = PlaybackSnapshot(
+        publishSnapshot(PlaybackSnapshot(
             title = title,
             artist = artist,
             album = album,
@@ -134,7 +141,17 @@ class PlaybackListenerService : NotificationListenerService() {
             isPlaying = isPlaying,
             sourcePackage = chosen.packageName.orEmpty(),
             updatedAtMs = System.currentTimeMillis(),
-        )
+        ))
+    }
+
+    // updatedAtMs changes on every poll; excluding it from the comparison stops the
+    // overlay from re-rendering several times a second when nothing actually changed
+    // (paused / no track). While playing, positionMs still changes and publishes.
+    private fun publishSnapshot(next: PlaybackSnapshot) {
+        val current = _snapshot.value
+        if (next.copy(updatedAtMs = current.updatedAtMs) != current) {
+            _snapshot.value = next
+        }
     }
 
     private fun pickBestController(controllers: List<MediaController>): MediaController? {
@@ -169,7 +186,7 @@ class PlaybackListenerService : NotificationListenerService() {
     }
 
     companion object {
-        private const val POLL_INTERVAL_MS = 200L
+        private const val POLL_INTERVAL_MS = 300L
 
         private val ALLOWED_MUSIC_PACKAGES = setOf(
             "com.google.android.apps.youtube.music", // YouTube Music

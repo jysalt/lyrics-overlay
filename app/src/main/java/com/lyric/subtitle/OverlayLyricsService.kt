@@ -56,6 +56,7 @@ class OverlayLyricsService : Service() {
     private var currentNote = ""
     private var currentTranslationPending = false
     private var fetchJob: Job? = null
+    private var fetchGeneration = 0
     private var lastLoadedSignature = ""
 
     override fun onCreate() {
@@ -97,6 +98,7 @@ class OverlayLyricsService : Service() {
     override fun onDestroy() {
         _isRunning.value = false
         fetchJob?.cancel()
+        repository.cancelActiveCalls()
         detachOverlay()
         scope.cancel()
         super.onDestroy()
@@ -123,7 +125,7 @@ class OverlayLyricsService : Service() {
                     return@collect
                 }
 
-                val signature = "${track.songKey}|${settings.toneMode.key}|${settings.showPronunciation}|${settings.geminiModel}|${settings.geminiApiKey.isNotBlank()}"
+                val signature = "${track.songKey}|${settings.toneMode.key}|${settings.showPronunciation}|${settings.geminiModel}|${settings.geminiApiKey.hashCode()}"
                 if (signature != lastLoadedSignature) {
                     lastLoadedSignature = signature
                     currentSongKey = track.songKey
@@ -131,11 +133,13 @@ class OverlayLyricsService : Service() {
                     currentNote = "가사 찾는 중…"
                     currentTranslationPending = false
                     fetchJob?.cancel()
+                    repository.cancelActiveCalls()
+                    val generation = ++fetchGeneration
                     fetchJob = scope.launch {
                         val resolved = repository.loadLyricsProgressive(track, settings) { raw ->
                             // Step 1: synced original lyrics arrived from LRCLIB — paint them right away.
                             withContext(Dispatchers.Main.immediate) {
-                                if (raw.songKey == currentSongKey) {
+                                if (generation == fetchGeneration && raw.songKey == currentSongKey) {
                                     currentLines = raw.lines
                                     currentNote = raw.statusNote
                                     currentTranslationPending = raw.translationPending
@@ -146,7 +150,7 @@ class OverlayLyricsService : Service() {
                         // Step 2: Gemini translation finished (or failed) — use the LIVE playback snapshot,
                         // never the stale `track` captured before the network call.
                         withContext(Dispatchers.Main.immediate) {
-                            if (resolved.songKey == currentSongKey) {
+                            if (generation == fetchGeneration && resolved.songKey == currentSongKey) {
                                 currentLines = resolved.lines
                                 currentNote = resolved.statusNote
                                 currentTranslationPending = resolved.translationPending
@@ -172,7 +176,7 @@ class OverlayLyricsService : Service() {
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(18), dp(10), dp(18), dp(10))
+            setPadding(dp(20), dp(12), dp(20), dp(12))
             minimumWidth = dp(240)
         }
 
@@ -187,7 +191,7 @@ class OverlayLyricsService : Service() {
 
         val linePron = TextView(this).apply {
             setTextColor(Color.parseColor("#B8D7FF"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, (currentSettings.fontSizeSp - 2.5f).coerceAtLeast(10f))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, (currentSettings.fontSizeSp * 0.72f).coerceAtLeast(10f))
             gravity = Gravity.CENTER
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -196,7 +200,7 @@ class OverlayLyricsService : Service() {
 
         val line2 = TextView(this).apply {
             setTextColor(Color.parseColor("#F5E28A"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, (currentSettings.fontSizeSp - 0.5f).coerceAtLeast(11f))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, (currentSettings.fontSizeSp * 0.92f).coerceAtLeast(11f))
             gravity = Gravity.CENTER
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
@@ -215,8 +219,8 @@ class OverlayLyricsService : Service() {
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            x = currentSettings.overlayX
-            y = currentSettings.overlayY
+            x = clampOverlayX(currentSettings.overlayX)
+            y = clampOverlayY(currentSettings.overlayY)
             // Android 12+ blocks FLAG_NOT_TOUCHABLE pass-through on alpha > 0.8f windows.
             alpha = computeWindowAlpha(currentSettings.touchLocked)
         }
@@ -230,9 +234,28 @@ class OverlayLyricsService : Service() {
         layoutParams = params
 
         applyOverlayStyle()
-        runCatching {
+        val attached = runCatching {
             windowManager.addView(container, params)
+        }.isSuccess
+        if (!attached) {
+            overlayView = null
+            primaryText = null
+            pronText = null
+            translatedText = null
+            layoutParams = null
         }
+    }
+
+    private fun clampOverlayX(x: Int): Int {
+        val limit = resources.displayMetrics.widthPixels / 2
+        return x.coerceIn(-limit, limit)
+    }
+
+    private fun clampOverlayY(y: Int): Int {
+        // Keep at least a grabbable strip on screen; a saved off-screen y would
+        // otherwise make the band unrecoverable across restarts.
+        val limit = (resources.displayMetrics.heightPixels - dp(64)).coerceAtLeast(0)
+        return y.coerceIn(0, limit)
     }
 
     private fun attachDragListener(view: View, params: WindowManager.LayoutParams) {
@@ -251,8 +274,8 @@ class OverlayLyricsService : Service() {
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    params.x = startX + (event.rawX - touchX).toInt()
-                    params.y = (startY + (event.rawY - touchY).toInt()).coerceAtLeast(0)
+                    params.x = clampOverlayX(startX + (event.rawX - touchX).toInt())
+                    params.y = clampOverlayY(startY + (event.rawY - touchY).toInt())
                     runCatching { windowManager.updateViewLayout(view, params) }
                     true
                 }
@@ -273,19 +296,33 @@ class OverlayLyricsService : Service() {
         val view = overlayView ?: return
         val params = layoutParams ?: return
 
-        val bgAlpha = (currentSettings.bgOpacity * 255).toInt().coerceIn(90, 255)
+        // Background and text opacity are independent. When locked, the window alpha
+        // is capped at 0.8 (Android 12+ touch-through rule) and would dim both, so
+        // compensate each layer back toward its own setting.
+        val windowAlpha = computeWindowAlpha(currentSettings.touchLocked)
+        val bgAlpha = ((currentSettings.bgOpacity / windowAlpha).coerceAtMost(1f) * 255).toInt().coerceIn(60, 255)
         view.background = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(12).toFloat()
+            cornerRadius = dp(16).toFloat()
             setColor(Color.argb(bgAlpha, 0, 0, 0))
             if (!currentSettings.touchLocked) {
                 setStroke(dp(1), Color.argb(95, 255, 255, 255))
             }
         }
 
-        primaryText?.setTextSize(TypedValue.COMPLEX_UNIT_SP, currentSettings.fontSizeSp)
-        pronText?.setTextSize(TypedValue.COMPLEX_UNIT_SP, (currentSettings.fontSizeSp - 2.5f).coerceAtLeast(10f))
-        translatedText?.setTextSize(TypedValue.COMPLEX_UNIT_SP, (currentSettings.fontSizeSp - 0.5f).coerceAtLeast(11f))
+        val textAlpha = (currentSettings.textOpacity / windowAlpha).coerceAtMost(1f)
+        primaryText?.apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, currentSettings.fontSizeSp)
+            setTextColor(Color.argb((textAlpha * 255).toInt(), 255, 255, 255))
+        }
+        pronText?.apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, (currentSettings.fontSizeSp * 0.72f).coerceAtLeast(10f))
+            setTextColor(Color.argb((textAlpha * 0.75f * 255).toInt(), 184, 215, 255))
+        }
+        translatedText?.apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, (currentSettings.fontSizeSp * 0.92f).coerceAtLeast(11f))
+            setTextColor(Color.argb((textAlpha * 0.92f * 255).toInt(), 245, 226, 138))
+        }
 
         params.flags = buildWindowFlags(currentSettings.touchLocked)
         params.alpha = computeWindowAlpha(currentSettings.touchLocked)

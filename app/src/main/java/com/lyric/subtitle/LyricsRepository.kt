@@ -3,6 +3,7 @@ package com.lyric.subtitle
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -13,6 +14,7 @@ import java.io.File
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class LyricsRepository(private val context: Context) {
 
@@ -20,6 +22,17 @@ class LyricsRepository(private val context: Context) {
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(40, TimeUnit.SECONDS)
         .build()
+
+    // Blocking OkHttp execute() ignores coroutine cancellation, so keep the in-flight
+    // call to cancel it directly when the track/settings change mid-fetch.
+    @Volatile private var activeCall: Call? = null
+    private val callGeneration = AtomicInteger(0)
+
+    fun cancelActiveCalls() {
+        callGeneration.incrementAndGet()
+        activeCall?.cancel()
+        activeCall = null
+    }
 
     private val cacheDir: File by lazy {
         File(context.filesDir, "lyrics_cache").apply { mkdirs() }
@@ -42,6 +55,7 @@ class LyricsRepository(private val context: Context) {
         settings: OverlaySettings,
         onRawReady: suspend (ResolvedLyrics) -> Unit,
     ): ResolvedLyrics = withContext(Dispatchers.IO) {
+        val generation = callGeneration.get()
         val cleanTitle = cleanTrackTitle(track.title)
         val cleanArtist = cleanArtistName(track.artist)
         val model = SettingsStore.migrateModel(settings.geminiModel)
@@ -60,7 +74,7 @@ class LyricsRepository(private val context: Context) {
             return@withContext ResolvedLyrics(track.songKey, cached, "캐시")
         }
 
-        val syncedLrc = fetchSyncedLrc(cleanTitle, cleanArtist, track.durationMs)
+        val syncedLrc = fetchSyncedLrc(cleanTitle, cleanArtist, track.durationMs, generation)
             ?: return@withContext ResolvedLyrics(
                 songKey = track.songKey,
                 lines = emptyList(),
@@ -97,20 +111,23 @@ class LyricsRepository(private val context: Context) {
                 preferredModel = model,
                 tone = settings.toneMode,
                 includePron = settings.showPronunciation,
+                generation = generation,
             ) ?: baseLines
         } else {
             baseLines
         }
 
-        val translated = finalLines.any { it.ko.isNotBlank() }
-        // Only cache successful translations (or the no-API-key raw result); a transient Gemini
-        // failure should be retried on the next load instead of being cached as final.
-        if (translated || !canTranslate) {
+        val fullyTranslated = finalLines.all { it.ko.isNotBlank() }
+        val partlyTranslated = finalLines.any { it.ko.isNotBlank() }
+        // Cache only a complete translation (or the no-API-key raw result). A partial or
+        // failed translation must be retried on the next load, not frozen in the cache.
+        if (fullyTranslated || !canTranslate) {
             writeCache(cacheKey, finalLines)
         }
         val note = when {
             !canTranslate -> "원문 (Gemini API 키 미설정)"
-            translated -> "번역 완료"
+            fullyTranslated -> "번역 완료"
+            partlyTranslated -> "부분 번역 (다음 재생 때 재시도)"
             else -> "번역 실패 (원문 표시)"
         }
         ResolvedLyrics(track.songKey, finalLines, note, translationPending = false)
@@ -125,7 +142,7 @@ class LyricsRepository(private val context: Context) {
         deleted
     }
 
-    private fun fetchSyncedLrc(title: String, artist: String, durationMs: Long): String? {
+    private fun fetchSyncedLrc(title: String, artist: String, durationMs: Long, generation: Int): String? {
         val encodedTitle = URLEncoder.encode(title, "UTF-8")
         val encodedArtist = URLEncoder.encode(artist, "UTF-8")
         val durationSec = (durationMs / 1000).coerceAtLeast(0L)
@@ -136,16 +153,20 @@ class LyricsRepository(private val context: Context) {
             if (durationSec > 0L) append("&duration=$durationSec")
         }
         executeGet(getUrl)?.let { body ->
-            val obj = JSONObject(body)
-            val synced = obj.optString("syncedLyrics", "").trim()
+            // LRCLIB can return a non-JSON 200 body (e.g. an HTML error page); never let
+            // a parse failure escape and kill the process.
+            val synced = runCatching {
+                JSONObject(body).optString("syncedLyrics", "").trim()
+            }.getOrDefault("")
             if (synced.isNotEmpty() && synced != "null") return synced
         }
+        if (generation != callGeneration.get()) return null
 
         // 2) Fallback to /api/search + closest duration match
         val searchQuery = URLEncoder.encode("$title $artist".trim(), "UTF-8")
         val searchUrl = "https://lrclib.net/api/search?q=$searchQuery"
         val searchBody = executeGet(searchUrl) ?: return null
-        val arr = JSONArray(searchBody)
+        val arr = runCatching { JSONArray(searchBody) }.getOrNull() ?: return null
         var bestLrc: String? = null
         var bestDiff = Long.MAX_VALUE
 
@@ -176,12 +197,15 @@ class LyricsRepository(private val context: Context) {
         preferredModel: String,
         tone: ToneMode,
         includePron: Boolean,
+        generation: Int,
     ): List<LyricLine>? {
         val candidates = buildList {
             add(preferredModel)
             FALLBACK_MODELS.forEach { if (!contains(it)) add(it) }
         }
         for (model in candidates) {
+            // A cancelled call throws and would otherwise fall through to the next model.
+            if (generation != callGeneration.get()) return null
             val result = runCatching {
                 callGeminiOnce(lines, title, artist, apiKey, model, tone, includePron)
             }.getOrNull()
@@ -267,7 +291,9 @@ class LyricsRepository(private val context: Context) {
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
-        client.newCall(req).execute().use { resp ->
+        val call = client.newCall(req)
+        activeCall = call
+        call.execute().use { resp ->
             if (!resp.isSuccessful) return null
             val body = resp.body?.string().orEmpty()
             val root = JSONObject(body)
@@ -307,7 +333,9 @@ class LyricsRepository(private val context: Context) {
             .get()
             .build()
         return runCatching {
-            client.newCall(req).execute().use { resp ->
+            val call = client.newCall(req)
+            activeCall = call
+            call.execute().use { resp ->
                 if (!resp.isSuccessful) return null
                 resp.body?.string()
             }
@@ -332,7 +360,7 @@ class LyricsRepository(private val context: Context) {
                         )
                     )
                 }
-            }
+            }.takeIf { it.isNotEmpty() }
         }.getOrNull()
     }
 
