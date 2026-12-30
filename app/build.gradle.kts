@@ -8,6 +8,28 @@ android {
     namespace = "com.lyric.subtitle"
     compileSdk = 35
 
+    val ksPath = System.getenv("BANDIGASA_KEYSTORE_PATH")
+    val ksPass = System.getenv("BANDIGASA_STORE_PASSWORD")
+    val ksAlias = System.getenv("BANDIGASA_KEY_ALIAS")
+    val ksKeyPass = System.getenv("BANDIGASA_KEY_PASSWORD")
+    val hasFixedKeystore = !ksPath.isNullOrBlank() &&
+        file(ksPath).exists() &&
+        !ksPass.isNullOrBlank() &&
+        !ksAlias.isNullOrBlank() &&
+        !ksKeyPass.isNullOrBlank()
+
+    signingConfigs {
+        if (hasFixedKeystore) {
+            create("fixedDebug") {
+                storeFile = file(ksPath!!)
+                storePassword = ksPass
+                storeType = "PKCS12"
+                keyAlias = ksAlias
+                keyPassword = ksKeyPass
+            }
+        }
+    }
+
     defaultConfig {
         applicationId = "com.lyric.subtitle"
         minSdk = 26
@@ -17,6 +39,11 @@ android {
     }
 
     buildTypes {
+        debug {
+            if (hasFixedKeystore) {
+                signingConfig = signingConfigs.getByName("fixedDebug")
+            }
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(
