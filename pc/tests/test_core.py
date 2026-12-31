@@ -268,6 +268,33 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class OverlayWindowStyleTest(unittest.TestCase):
+    def test_toolwindow_and_no_appwindow(self):
+        import bandi_pc
+        style = bandi_pc.overlay_exstyle(bandi_pc.WS_EX_APPWINDOW, click_through=False)
+        self.assertTrue(style & bandi_pc.WS_EX_TOOLWINDOW)
+        self.assertFalse(style & bandi_pc.WS_EX_APPWINDOW)
+        self.assertFalse(style & bandi_pc.WS_EX_TRANSPARENT)
+
+    def test_click_through_toggle_keeps_toolwindow(self):
+        import bandi_pc
+        on = bandi_pc.overlay_exstyle(0, click_through=True)
+        self.assertTrue(on & bandi_pc.WS_EX_TOOLWINDOW)
+        self.assertTrue(on & bandi_pc.WS_EX_TRANSPARENT)
+        self.assertTrue(on & bandi_pc.WS_EX_LAYERED)
+        off = bandi_pc.overlay_exstyle(on, click_through=False)
+        self.assertTrue(off & bandi_pc.WS_EX_TOOLWINDOW)
+        self.assertFalse(off & bandi_pc.WS_EX_TRANSPARENT)
+
+    def test_overlay_visible_config_saved_value(self):
+        import bandi_pc
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            self.assertTrue(bandi_pc.load_config(path)["overlay_visible"])
+            path.write_text(json.dumps({"overlay_visible": False}), encoding="utf-8")
+            self.assertFalse(bandi_pc.load_config(path)["overlay_visible"])
+
+
 class MediaSessionTest(unittest.TestCase):
     def test_parse_playing(self):
         from media_session import parse_session_json

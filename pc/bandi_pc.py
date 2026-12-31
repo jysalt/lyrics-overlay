@@ -64,6 +64,7 @@ DEFAULT_CONFIG = {
     "color_translation": "노랑",
     "color_pronunciation": "하늘",
     "sync_offset_ms": 0,
+    "overlay_visible": True,
     "overlay_x": None,
     "overlay_bottom": None,
 }
@@ -72,6 +73,32 @@ DETECT_INTERVAL_MS = 700
 MEDIA_POLL_SEC = 2.0  # GSMTC 실제 재생 위치 폴링
 TICK_INTERVAL_MS = 200
 ABSENCE_PAUSE_SEC = 15.0  # 감지 창이 사라진 지 이만큼 지나면 시계 일시정지
+
+# Windows 확장 창 스타일 (자막 오버레이 전용)
+GWL_EXSTYLE = -20
+WS_EX_TOOLWINDOW = 0x00000080   # 작업 표시줄/Alt+Tab/작업 보기에 안 뜸
+WS_EX_APPWINDOW = 0x00040000    # 작업 표시줄에 강제로 뜨게 함 (오버레이에선 제거)
+WS_EX_TRANSPARENT = 0x00000020  # 클릭 통과
+WS_EX_LAYERED = 0x00080000
+
+# 제어 창 색상 (ttk clam 테마 기준)
+UI_BG = "#EEF1F5"
+UI_SURFACE = "#FFFFFF"
+UI_TEXT = "#1F2430"
+UI_MUTED = "#6B7280"
+UI_ACCENT = "#3B82F6"
+UI_ACCENT_DARK = "#2563EB"
+UI_BORDER = "#D8DEE8"
+
+
+def overlay_exstyle(style: int, click_through: bool) -> int:
+    """오버레이 확장 스타일 계산: 항상 도구 창으로, 클릭 통과만 토글."""
+    style = (style | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW
+    if click_through:
+        style |= WS_EX_TRANSPARENT | WS_EX_LAYERED
+    else:
+        style &= ~WS_EX_TRANSPARENT
+    return style
 
 
 def load_config(path: Path) -> dict:
@@ -83,6 +110,7 @@ def load_config(path: Path) -> dict:
     except (OSError, json.JSONDecodeError, ValueError):
         pass
     config["model"] = migrate_model(str(config.get("model") or ""))
+    config["overlay_visible"] = bool(config.get("overlay_visible", True))
     # 옛 기본 크기(22)는 너무 크다는 피드백으로 새 기본값 16으로 한 번만 낮춘다.
     # 사용자가 직접 바꾼 크기는 font_size_touched가 저장돼 있어 유지된다.
     if not config.get("font_size_touched") and config.get("font_size") == 22:
@@ -180,27 +208,78 @@ class BandiPC:
         return "Spotify / YouTube Music 창 제목으로 현재 곡을 감지하는 중…"
 
     # ------------------------------------------------------------- 제어 창
+    def _apply_theme(self) -> None:
+        """제어 창 ttk 스타일 정리 (clam 테마라야 색상이 실제로 먹는다)."""
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        family = self.font_family
+        style.configure(".", font=(family, 10), foreground=UI_TEXT, background=UI_BG)
+        style.configure("TFrame", background=UI_BG)
+        style.configure("TLabel", background=UI_BG, foreground=UI_TEXT)
+        style.configure("Title.TLabel", font=(family, 14, "bold"), foreground=UI_TEXT)
+        style.configure("Muted.TLabel", foreground=UI_MUTED)
+        style.configure("Section.TLabel", font=(family, 11, "bold"),
+                        foreground=UI_ACCENT_DARK)
+        style.configure("TButton", padding=(9, 4), relief="flat",
+                        background=UI_SURFACE, foreground=UI_TEXT,
+                        bordercolor=UI_BORDER, lightcolor=UI_SURFACE,
+                        darkcolor=UI_BORDER, focusthickness=0)
+        style.map("TButton",
+                  background=[("pressed", "#E2E8F0"), ("active", "#F1F5F9"),
+                              ("disabled", UI_BG)],
+                  foreground=[("disabled", UI_MUTED)])
+        style.configure("Accent.TButton", background=UI_ACCENT, foreground="#FFFFFF",
+                        bordercolor=UI_ACCENT, lightcolor=UI_ACCENT,
+                        darkcolor=UI_ACCENT_DARK)
+        style.map("Accent.TButton",
+                  background=[("pressed", UI_ACCENT_DARK), ("active", UI_ACCENT_DARK),
+                              ("disabled", UI_BORDER)],
+                  foreground=[("disabled", UI_MUTED)])
+        style.configure("TCheckbutton", background=UI_BG, foreground=UI_TEXT,
+                        indicatorbackground=UI_SURFACE, indicatorforeground=UI_ACCENT,
+                        focusthickness=0, padding=(2, 2))
+        style.map("TCheckbutton", background=[("active", UI_BG)])
+        style.configure("TEntry", fieldbackground=UI_SURFACE, foreground=UI_TEXT,
+                        bordercolor=UI_BORDER, lightcolor=UI_SURFACE,
+                        darkcolor=UI_BORDER, padding=(5, 3))
+        style.configure("TCombobox", fieldbackground=UI_SURFACE, foreground=UI_TEXT,
+                        background=UI_SURFACE, bordercolor=UI_BORDER,
+                        arrowcolor=UI_MUTED, padding=(5, 3))
+        style.map("TCombobox", fieldbackground=[("readonly", UI_SURFACE)])
+        style.configure("TSeparator", background=UI_BORDER)
+        style.configure("Horizontal.TScale", background=UI_BG,
+                        troughcolor=UI_BORDER, slidercolor=UI_ACCENT,
+                        lightcolor=UI_ACCENT, darkcolor=UI_ACCENT_DARK)
+        self.root.configure(bg=UI_BG)
+
     def _build_control_window(self) -> None:
         root = self.root
         root.title("반디가사 PC")
-        root.minsize(460, 560)
+        root.minsize(480, 580)
+        self._apply_theme()
 
-        pad = {"padx": 10, "pady": 4}
+        pad = {"padx": 2, "pady": 3}
         frame = ttk.Frame(root)
-        frame.pack(fill="both", expand=True, **pad)
+        frame.pack(fill="both", expand=True, padx=16, pady=14)
 
         self.track_var = tk.StringVar(value="재생 중인 곡 없음")
-        ttk.Label(frame, textvariable=self.track_var,
-                  font=(self.font_family, 13, "bold"), wraplength=440).pack(anchor="w", **pad)
+        ttk.Label(frame, textvariable=self.track_var, style="Title.TLabel",
+                  wraplength=440).pack(anchor="w", **pad)
         self.status_var = tk.StringVar(value="")
-        ttk.Label(frame, textvariable=self.status_var, wraplength=440).pack(anchor="w", **pad)
+        ttk.Label(frame, textvariable=self.status_var, style="Muted.TLabel",
+                  wraplength=440).pack(anchor="w", **pad)
         self.position_var = tk.StringVar(value="0:00")
-        ttk.Label(frame, textvariable=self.position_var).pack(anchor="w", **pad)
+        ttk.Label(frame, textvariable=self.position_var,
+                  style="Muted.TLabel").pack(anchor="w", **pad)
 
         # 재생 제어
         controls = ttk.Frame(frame)
         controls.pack(anchor="w", **pad)
-        self.pause_button = ttk.Button(controls, text="일시정지 (Space)", command=self._toggle_pause)
+        self.pause_button = ttk.Button(controls, text="일시정지 (Space)", style="Accent.TButton",
+                                       command=self._toggle_pause)
         self.pause_button.pack(side="left", padx=2)
         ttk.Button(controls, text="처음부터 (R)", command=self._restart).pack(side="left", padx=2)
         ttk.Button(controls, text="가사 다시 불러오기", command=self._reload_lyrics).pack(side="left", padx=2)
@@ -232,11 +311,10 @@ class BandiPC:
         ttk.Entry(seek, textvariable=self.seek_var, width=9).pack(side="left", padx=4)
         ttk.Button(seek, text="이동", command=self._seek).pack(side="left")
 
-        ttk.Separator(frame).pack(fill="x", pady=8)
+        ttk.Separator(frame).pack(fill="x", pady=10)
 
         # 수동 입력
-        ttk.Label(frame, text="수동 곡 입력 (자동 감지가 안 될 때)",
-                  font=(self.font_family, 11, "bold")).pack(anchor="w", **pad)
+        ttk.Label(frame, text="수동 곡 입력 (자동 감지가 안 될 때)", style="Section.TLabel").pack(anchor="w", **pad)
         manual = ttk.Frame(frame)
         manual.pack(anchor="w", **pad)
         ttk.Label(manual, text="아티스트").grid(row=0, column=0, sticky="e", padx=2, pady=2)
@@ -253,7 +331,7 @@ class BandiPC:
             row=2, column=1, sticky="w", pady=2)
         manual_buttons = ttk.Frame(frame)
         manual_buttons.pack(anchor="w", **pad)
-        ttk.Button(manual_buttons, text="이 곡으로 시작 (지금부터 0초)",
+        ttk.Button(manual_buttons, text="이 곡으로 시작 (지금부터 0초)", style="Accent.TButton",
                    command=self._start_manual).pack(side="left", padx=2)
         ttk.Button(manual_buttons, text="자동 감지로 복귀",
                    command=self._resume_auto).pack(side="left", padx=2)
@@ -261,10 +339,10 @@ class BandiPC:
         ttk.Checkbutton(frame, text="자동 감지 켜기", variable=self.auto_detect_var,
                         command=self._on_auto_detect_toggle).pack(anchor="w", **pad)
 
-        ttk.Separator(frame).pack(fill="x", pady=8)
+        ttk.Separator(frame).pack(fill="x", pady=10)
 
         # 표시 설정
-        ttk.Label(frame, text="자막 표시", font=(self.font_family, 11, "bold")).pack(anchor="w", **pad)
+        ttk.Label(frame, text="자막 표시", style="Section.TLabel").pack(anchor="w", **pad)
         self.show_pron_var = tk.BooleanVar(value=bool(self.config["show_pron"]))
         ttk.Checkbutton(frame, text="한글 발음 표시 (P)", variable=self.show_pron_var,
                         command=self._on_display_setting).pack(anchor="w", **pad)
@@ -272,7 +350,7 @@ class BandiPC:
         ttk.Checkbutton(frame, text="클릭 통과 (T) — 켜면 자막 띠를 드래그할 수 없어요",
                         variable=self.click_through_var,
                         command=self._on_display_setting).pack(anchor="w", **pad)
-        self.overlay_visible_var = tk.BooleanVar(value=True)
+        self.overlay_visible_var = tk.BooleanVar(value=bool(self.config["overlay_visible"]))
         ttk.Checkbutton(frame, text="자막 띠 표시 (H)", variable=self.overlay_visible_var,
                         command=self._on_overlay_visibility).pack(anchor="w", **pad)
 
@@ -310,10 +388,10 @@ class BandiPC:
         ttk.Scale(sliders, from_=0.3, to=1.0, variable=self.alpha_var, length=180,
                   command=lambda _v: self._on_display_setting()).grid(row=1, column=1)
 
-        ttk.Separator(frame).pack(fill="x", pady=8)
+        ttk.Separator(frame).pack(fill="x", pady=10)
 
         # Gemini 설정
-        ttk.Label(frame, text="Gemini 번역", font=(self.font_family, 11, "bold")).pack(anchor="w", **pad)
+        ttk.Label(frame, text="Gemini 번역", style="Section.TLabel").pack(anchor="w", **pad)
         gemini = ttk.Frame(frame)
         gemini.pack(anchor="w", **pad)
         ttk.Label(gemini, text="API 키").grid(row=0, column=0, sticky="e", padx=2, pady=2)
@@ -322,12 +400,12 @@ class BandiPC:
         ttk.Label(gemini, text="모델").grid(row=1, column=0, sticky="e", padx=2, pady=2)
         self.model_var = tk.StringVar(value=str(self.config["model"]))
         ttk.Entry(gemini, textvariable=self.model_var, width=40).grid(row=1, column=1, pady=2)
-        ttk.Button(frame, text="API 키/모델 저장하고 다시 번역",
+        ttk.Button(frame, text="API 키/모델 저장하고 다시 번역", style="Accent.TButton",
                    command=self._save_gemini_settings).pack(anchor="w", **pad)
         env_note = ("환경변수 GEMINI_API_KEY가 설정되어 있어 그 키를 사용 중이에요."
                     if os.environ.get("GEMINI_API_KEY", "").strip()
                     else "키는 이 PC의 설정 파일에만 저장돼요. 환경변수 GEMINI_API_KEY도 쓸 수 있어요.")
-        ttk.Label(frame, text=env_note, wraplength=440).pack(anchor="w", **pad)
+        ttk.Label(frame, text=env_note, style="Muted.TLabel", wraplength=440).pack(anchor="w", **pad)
 
         root.bind("<KeyPress>", self._on_key)
 
@@ -364,9 +442,23 @@ class BandiPC:
                        self.label_translation, self.label_pronunciation):
             widget.bind("<ButtonPress-1>", self._drag_start)
             widget.bind("<B1-Motion>", self._drag_move)
+            widget.bind("<Double-Button-1>", self._show_control_window)
         self._drag_offset = (0, 0)
         overlay.update_idletasks()
+        self._apply_overlay_exstyle()
         self._place_overlay()
+
+    def _show_control_window(self, _event=None) -> None:
+        """자막 띠 더블클릭 → 설정(제어) 창을 앞으로 가져온다."""
+        root = self.root
+        try:
+            root.deiconify()  # 최소화/숨김 상태면 복원
+            root.lift()
+            root.attributes("-topmost", True)
+            root.focus_force()
+            root.after(150, lambda: root.attributes("-topmost", False))
+        except tk.TclError:
+            pass
 
     def _overlay_height(self) -> int:
         """라벨 텍스트/폰트 기준 오버레이 높이 (줄바꿈 행 수 추정 포함)."""
@@ -407,23 +499,34 @@ class BandiPC:
         self.overlay_bottom = top + self.overlay.winfo_height()
         self._place_overlay()
 
-    def _set_click_through(self, enabled: bool) -> None:
-        """Windows: WS_EX_TRANSPARENT로 클릭을 아래 창으로 통과시킨다."""
+    def _apply_overlay_exstyle(self) -> None:
+        """Windows: 오버레이를 도구 창으로 만들어 작업 보기/Alt+Tab에 안 뜨게 한다.
+
+        Tk 최상위 창은 winfo_id()가 자식 HWND라, 실제 최상위인 부모 HWND에
+        스타일을 적용해야 한다. 클릭 통과(WS_EX_TRANSPARENT)도 여기서 함께 건다.
+        제어 창에는 적용하지 않는다.
+        """
         if sys.platform != "win32":
             return
         try:
             import ctypes
-            hwnd = self.overlay.winfo_id()
             user32 = ctypes.windll.user32
-            gwl_exstyle = -20
-            ws_ex_transparent = 0x00000020
-            ws_ex_layered = 0x00080000
-            style = user32.GetWindowLongW(hwnd, gwl_exstyle)
-            if enabled:
-                style |= ws_ex_transparent | ws_ex_layered
-            else:
-                style &= ~ws_ex_transparent
-            user32.SetWindowLongW(hwnd, gwl_exstyle, style)
+            user32.GetParent.argtypes = [ctypes.c_void_p]
+            user32.GetParent.restype = ctypes.c_void_p
+            get_long = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+            set_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+            get_long.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            get_long.restype = ctypes.c_ssize_t
+            set_long.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
+            set_long.restype = ctypes.c_ssize_t
+            hwnd = user32.GetParent(self.overlay.winfo_id()) or self.overlay.winfo_id()
+            click_through = bool(getattr(self, "click_through_var", None)
+                                 and self.click_through_var.get())
+            style = overlay_exstyle(int(get_long(hwnd, GWL_EXSTYLE)), click_through)
+            set_long(hwnd, GWL_EXSTYLE, style)
+            # 스타일 변경을 즉시 반영 (이동/크기/순서/포커스는 건드리지 않음)
+            swp = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020  # NOSIZE|NOMOVE|NOZORDER|NOACTIVATE|FRAMECHANGED
+            user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, swp)
         except Exception:
             pass
 
@@ -448,7 +551,7 @@ class BandiPC:
             self.overlay.attributes("-alpha", float(self.alpha_var.get()))
         except tk.TclError:
             pass
-        self._set_click_through(bool(self.click_through_var.get()))
+        self._apply_overlay_exstyle()
         self.last_line_index = -2
         self._place_overlay()
 
@@ -464,6 +567,7 @@ class BandiPC:
             "color_translation": self.color_vars["color_translation"].get(),
             "color_pronunciation": self.color_vars["color_pronunciation"].get(),
             "sync_offset_ms": int(self.clock.offset_ms),
+            "overlay_visible": bool(self.overlay_visible_var.get()),
             "overlay_x": int(self.overlay_x),
             "overlay_bottom": int(self.overlay_bottom),
         })
@@ -484,12 +588,17 @@ class BandiPC:
         self._on_font_size_changed()
 
     def _on_overlay_visibility(self) -> None:
+        # 설정 체크박스와 H 단축키가 같은 경로를 타므로 여기서 저장까지 한다.
         self._refresh_overlay_visibility()
+        self._collect_config()
+        self._save_config()
 
     def _refresh_overlay_visibility(self) -> None:
         """자막 띠는 (표시 켜짐) AND (곡 감지됨)일 때만 보인다."""
         if self.overlay_visible_var.get() and self.song_detected:
+            self._apply_overlay_exstyle()
             self.overlay.deiconify()
+            self._apply_overlay_exstyle()  # deiconify가 스타일을 되돌리는 경우 대비
             self.overlay.attributes("-topmost", True)
             self._place_overlay()
         else:
