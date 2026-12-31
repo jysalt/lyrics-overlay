@@ -217,16 +217,20 @@ def list_window_titles() -> list[tuple[str, str, bool]]:
         enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
         def callback(hwnd, _lparam):
-            if not user32.IsWindowVisible(hwnd):
-                return True
-            length = user32.GetWindowTextLengthW(hwnd)
-            if length <= 0:
-                return True
-            buf = ctypes.create_unicode_buffer(length + 1)
-            user32.GetWindowTextW(hwnd, buf, length + 1)
-            title = buf.value.strip()
-            if title:
-                results.append((title, process_name(hwnd), hwnd == foreground))
+            # 창 하나에서 오류가 나도 열거 전체가 중단되면 안 된다.
+            try:
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                length = user32.GetWindowTextLengthW(hwnd)
+                if length <= 0:
+                    return True
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buf, length + 1)
+                title = buf.value.strip()
+                if title:
+                    results.append((title, process_name(hwnd), hwnd == foreground))
+            except Exception:
+                pass
             return True
 
         user32.EnumWindows(enum_proc(callback), 0)
@@ -239,7 +243,10 @@ def detect_current() -> Detection | None:
     """현재 재생 중인 것으로 보이는 곡 1개. 감지 불가면 None."""
     detections = []
     for title, proc, is_foreground in list_window_titles():
-        detection = parse_window_title(title, proc)
+        try:
+            detection = parse_window_title(title, proc)
+        except Exception:
+            continue  # 제목 하나가 이상해도 나머지 창 감지는 계속한다
         if detection is not None:
             detection.foreground = is_foreground
             detections.append(detection)

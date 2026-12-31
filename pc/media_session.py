@@ -171,7 +171,7 @@ class MediaSessionReader:
             self._proc = None
         return self._proc
 
-    def read(self) -> MediaSession | None:
+    def read(self, timeout_sec: float = 5.0) -> MediaSession | None:
         with self._lock:
             proc = self._ensure_proc()
             if proc is None or proc.stdin is None or proc.stdout is None:
@@ -179,9 +179,28 @@ class MediaSessionReader:
             try:
                 proc.stdin.write("\n")
                 proc.stdin.flush()
-                line = proc.stdout.readline()
             except (OSError, ValueError):
-                line = ""
+                self.close()
+                return None
+            # readline()에는 타임아웃이 없어, PowerShell이 WinRT 호출에서
+            # 멈추면 폴링 스레드가 영영 막혀 GSMTC 감지가 죽는다.
+            # 별도 스레드로 읽고 제한 시간을 넘기면 프로세스를 버린다.
+            # (다음 read()에서 새로 띄운다.)
+            result: list[str] = []
+
+            def _read_line() -> None:
+                try:
+                    result.append(proc.stdout.readline())
+                except (OSError, ValueError):
+                    result.append("")
+
+            reader = threading.Thread(target=_read_line, daemon=True)
+            reader.start()
+            reader.join(timeout_sec)
+            if reader.is_alive():
+                self.close()  # 죽이면 막힌 readline도 풀린다
+                return None
+            line = result[0] if result else ""
             if not line:
                 self.close()
                 return None

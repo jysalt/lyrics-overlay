@@ -204,6 +204,18 @@ def should_seek_to_session(clock_raw_ms: int, session_position_ms: int,
     return abs(clock_raw_ms - session_position_ms) > MEDIA_DRIFT_THRESHOLD_MS
 
 
+def session_action(playing: bool, is_same_track: bool) -> str:
+    """GSMTC 세션을 어떻게 반영할지: "start" / "update" / "ignore".
+
+    일시정지된 다른 곡 세션(다른 탭/앱에 남아 있는 세션 등)이 현재 곡을
+    가로채면, 시계가 멈춘 채 창 제목 감지로도 재개되지 않아 자동 감지가
+    죽은 것처럼 보인다. 그래서 일시정지 세션은 같은 곡일 때만 반영한다.
+    """
+    if is_same_track:
+        return "update"
+    return "start" if playing else "ignore"
+
+
 def same_track(a: Track | None, b: Track | None) -> bool:
     """소스가 달라도 같은 곡인지 (GSMTC vs 창 제목 감지 충돌 방지)."""
     if a is None or b is None:
@@ -235,6 +247,8 @@ class BandiPC:
         self._media_wake = threading.Event()  # 새 곡 감지 시 GSMTC 즉시 조회
         self.paused_by_source = False
         self.paused_by_absence = False
+        self._manual_paused = False  # Space 수동 일시정지는 자동 재개로 풀지 않는다
+        self._last_gsmtc_pause_at = 0.0  # GSMTC 일시정지 보고 시각 (monotonic)
         self.last_seen_at = 0.0
         self.last_line_index = -2  # 강제 갱신용 센티넬
         self._last_position_text = None  # UI 틱에서 값 바뀔 때만 갱신
@@ -276,6 +290,8 @@ class BandiPC:
             pass
 
     def _initial_status(self) -> str:
+        if not self.config.get("auto_detect", True):
+            return "자동 감지가 꺼져 있어요. '자동 감지 켜기'를 체크하세요."
         if sys.platform != "win32":
             return "자동 감지는 Windows에서만 동작해요. 수동 입력으로 곡을 지정하세요."
         if not self.api_key:
@@ -869,8 +885,11 @@ class BandiPC:
         self._awaiting_position_sync = not manual and not position_known
         if self._awaiting_position_sync:
             self._media_wake.set()
-        self.paused_by_source = False
+        # 일시정지 상태로 시작한 곡은 paused_by_source를 세워 둬야
+        # 재생이 감지될 때 시계가 재개된다. (안 세우면 영영 멈춰 있다.)
+        self.paused_by_source = not playing and not manual
         self.paused_by_absence = False
+        self._manual_paused = False
         self.last_seen_at = time.monotonic()
         self.clock.start(position_ms)
         if not playing:
@@ -923,7 +942,10 @@ class BandiPC:
     # ------------------------------------------------------- 미디어 세션(GSMTC)
     def _media_poll_loop(self) -> None:
         while True:
-            session = self.media_reader.read()
+            try:
+                session = self.media_reader.read()
+            except Exception:
+                session = None  # 조회 오류로 폴링 스레드가 죽으면 안 된다
             self.media_queue.put(session)
             # 평소엔 MEDIA_POLL_SEC 간격, 새 곡이 감지되면 깨워서 즉시 조회.
             self._media_wake.wait(MEDIA_POLL_SEC)
@@ -933,7 +955,9 @@ class BandiPC:
         session = None
         try:
             while True:
-                session = self.media_queue.get_nowait()
+                item = self.media_queue.get_nowait()
+                if item is not None:
+                    session = item  # 실패(None)가 직전 성공을 덮지 않게
         except queue.Empty:
             pass
         if session is None or self.manual_override or not self.auto_detect_var.get():
@@ -947,7 +971,10 @@ class BandiPC:
         # 위치값은 PowerShell이 계산한 시점 기준이라, 전송/큐/틱 동안
         # 지난 시간만큼 더해 현재 위치로 보정한다.
         position_ms = session.effective_position_ms()
-        if not same_track(self.track, track):
+        action = session_action(session.playing, same_track(self.track, track))
+        if action == "ignore":
+            return  # 일시정지된 다른 곡 세션은 현재 곡을 가로채지 않는다
+        if action == "start":
             self._start_track(track, position_ms=position_ms,
                               playing=session.playing, position_known=True)
             self._set_status("실제 재생 위치로 싱크를 맞췄어요.")
@@ -960,11 +987,16 @@ class BandiPC:
             self._refresh_overlay_visibility()
         if session.playing:
             self.paused_by_source = False
-            if not self.clock.playing:
+            if not self.clock.playing and not self._manual_paused:
                 self.clock.resume()
-        elif self.clock.playing:
-            self.clock.pause()
+        else:
+            # YouTube Music 창 제목은 일시정지해도 그대로라, 일시정지
+            # 판단은 GSMTC가 우선이다. 보고 시각을 남겨 창 제목 감지가
+            # 곧바로 재개해 버리지 않게 한다.
+            self._last_gsmtc_pause_at = time.monotonic()
             self.paused_by_source = True
+            if self.clock.playing:
+                self.clock.pause()
         if should_seek_to_session(self.clock.raw_position_ms(), position_ms,
                                   self._awaiting_position_sync):
             self.clock.seek(position_ms)
@@ -982,8 +1014,15 @@ class BandiPC:
 
     # ------------------------------------------------------------------ 감지
     def _poll_detection(self) -> None:
-        self._poll_detection_once()
-        self.root.after(DETECT_INTERVAL_MS, self._poll_detection)
+        try:
+            self._poll_detection_once()
+        except Exception:
+            pass  # 한 번의 오류로 자동 감지 체인이 영영 끊기면 안 된다
+        finally:
+            try:
+                self.root.after(DETECT_INTERVAL_MS, self._poll_detection)
+            except tk.TclError:
+                pass  # 종료 중
 
     def _poll_detection_once(self) -> None:
         if self.manual_override or not self.auto_detect_var.get():
@@ -999,7 +1038,13 @@ class BandiPC:
                 if not self.song_detected:
                     self.song_detected = True
                     self._refresh_overlay_visibility()
-                if self.paused_by_source or self.paused_by_absence:
+                # GSMTC가 방금 일시정지를 보고했으면 창 제목만으로 재개하지
+                # 않는다. (제목은 일시정지해도 그대로라 재생 증거가 못 된다.
+                #  GSMTC가 죽은 경우를 위해 4초 지나면 재개를 허용한다.)
+                gsmtc_recently_paused = now - self._last_gsmtc_pause_at < 4.0
+                if ((self.paused_by_source or self.paused_by_absence)
+                        and not self._manual_paused
+                        and not gsmtc_recently_paused):
                     self.paused_by_source = False
                     self.paused_by_absence = False
                     self.clock.resume()
@@ -1037,8 +1082,10 @@ class BandiPC:
         self.paused_by_absence = False
         if self.clock.playing:
             self.clock.pause()
+            self._manual_paused = True
             self._set_status("수동 일시정지")
         else:
+            self._manual_paused = False
             self.clock.resume()
             self.last_seen_at = time.monotonic()
             self.song_detected = True
@@ -1128,26 +1175,33 @@ class BandiPC:
 
     # ------------------------------------------------------------------ 표시 갱신
     def _tick(self) -> None:
-        self._drain_media_session()
-        self._drain_results()
-        position = self.clock.position_ms()
-        state = "재생 중" if self.clock.playing else "정지"
-        total = f" / {format_ms(self.lines[-1].time_ms)}" if self.lines else ""
-        position_text = f"{format_ms(position)}{total} · {state}"
-        if position_text != self._last_position_text:
-            self._last_position_text = position_text
-            self.position_var.set(position_text)
-        pause_text = ("재개 (Space)" if not self.clock.playing and self.track
-                      else "일시정지 (Space)")
-        if pause_text != self._last_pause_text:
-            self._last_pause_text = pause_text
-            self.pause_button.configure(text=pause_text)
+        try:
+            self._drain_media_session()
+            self._drain_results()
+            position = self.clock.position_ms()
+            state = "재생 중" if self.clock.playing else "정지"
+            total = f" / {format_ms(self.lines[-1].time_ms)}" if self.lines else ""
+            position_text = f"{format_ms(position)}{total} · {state}"
+            if position_text != self._last_position_text:
+                self._last_position_text = position_text
+                self.position_var.set(position_text)
+            pause_text = ("재개 (Space)" if not self.clock.playing and self.track
+                          else "일시정지 (Space)")
+            if pause_text != self._last_pause_text:
+                self._last_pause_text = pause_text
+                self.pause_button.configure(text=pause_text)
 
-        index = find_active_index(self.lines, position) if self.lines else -1
-        if index != self.last_line_index:
-            self.last_line_index = index
-            self._render_line(index)
-        self.root.after(TICK_INTERVAL_MS, self._tick)
+            index = find_active_index(self.lines, position) if self.lines else -1
+            if index != self.last_line_index:
+                self.last_line_index = index
+                self._render_line(index)
+        except Exception:
+            pass  # 한 번의 오류로 표시 갱신 체인이 끊기면 안 된다
+        finally:
+            try:
+                self.root.after(TICK_INTERVAL_MS, self._tick)
+            except tk.TclError:
+                pass  # 종료 중
 
     def _render_line(self, index: int) -> None:
         if self.track is None:

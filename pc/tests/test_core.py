@@ -415,3 +415,65 @@ class MediaSessionReaderTest(unittest.TestCase):
             self.assertIsNone(reader.read())
         reader.close()
         reader.close()  # 두 번 닫아도 오류 없음
+
+
+class AutoDetectRegressionTest(unittest.TestCase):
+    def test_paused_other_session_does_not_hijack(self):
+        import bandi_pc
+        # 일시정지된 다른 곡 세션은 무시, 재생 중인 다른 곡은 시작,
+        # 같은 곡은 재생/일시정지 모두 반영
+        self.assertEqual(bandi_pc.session_action(False, False), "ignore")
+        self.assertEqual(bandi_pc.session_action(True, False), "start")
+        self.assertEqual(bandi_pc.session_action(False, True), "update")
+        self.assertEqual(bandi_pc.session_action(True, True), "update")
+
+    def test_detect_current_skips_bad_title(self):
+        titles = [("bad", "", False), ("YELLOW GHOST | YouTube Music", "whale.exe", True)]
+        real_parse = detect_mod.parse_window_title
+
+        def flaky(title, proc=""):
+            if title == "bad":
+                raise ValueError("boom")
+            return real_parse(title, proc)
+
+        with mock.patch.object(detect_mod, "list_window_titles", return_value=titles), \
+                mock.patch.object(detect_mod, "parse_window_title", side_effect=flaky):
+            detection = detect_mod.detect_current()
+        self.assertIsNotNone(detection)
+        self.assertEqual(detection.track.title, "YELLOW GHOST")
+
+    def test_reader_read_times_out_on_hung_process(self):
+        import time as time_mod
+        from media_session import MediaSessionReader
+
+        class FakeStdin:
+            def write(self, _s):
+                pass
+
+            def flush(self):
+                pass
+
+        class FakeStdout:
+            def readline(self):
+                time_mod.sleep(2)
+                return "{}\n"
+
+        class FakeProc:
+            def __init__(self):
+                self.stdin = FakeStdin()
+                self.stdout = FakeStdout()
+                self.terminated = False
+
+            def poll(self):
+                return 0 if self.terminated else None
+
+            def terminate(self):
+                self.terminated = True
+
+        reader = MediaSessionReader()
+        fake = FakeProc()
+        reader._proc = fake
+        started = time_mod.monotonic()
+        self.assertIsNone(reader.read(timeout_sec=0.2))
+        self.assertLess(time_mod.monotonic() - started, 1.5)
+        self.assertTrue(fake.terminated)  # 멈춘 프로세스는 버리고 다음에 새로 띄운다
