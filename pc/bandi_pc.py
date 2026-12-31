@@ -56,7 +56,8 @@ DEFAULT_CONFIG = {
     "show_pron": False,
     "click_through": False,
     "auto_detect": True,
-    "font_size": 22,
+    "font_size": 16,
+    "font_size_touched": False,
     "alpha": 0.85,
     "color_original": "흰색",
     "color_translation": "노랑",
@@ -80,7 +81,31 @@ def load_config(path: Path) -> dict:
     except (OSError, json.JSONDecodeError, ValueError):
         pass
     config["model"] = migrate_model(str(config.get("model") or ""))
+    # 옛 기본 크기(22)는 너무 크다는 피드백으로 새 기본값 16으로 한 번만 낮춘다.
+    # 사용자가 직접 바꾼 크기는 font_size_touched가 저장돼 있어 유지된다.
+    if not config.get("font_size_touched") and config.get("font_size") == 22:
+        config["font_size"] = DEFAULT_CONFIG["font_size"]
+    try:
+        config["font_size"] = max(10, min(32, int(config["font_size"])))
+    except (TypeError, ValueError):
+        config["font_size"] = DEFAULT_CONFIG["font_size"]
     return config
+
+
+# 도트(픽셀) 글씨체 후보: Windows 기본 비트맵 폰트 돋움체/굴림체 우선.
+# 돋움체(DotumChe)는 도트 매트릭스 산세리프라 자막 가독성이 가장 좋다.
+DOT_FONT_CANDIDATES = (
+    "DotumChe", "돋움체", "GulimChe", "굴림체", "GungsuhChe", "궁서체",
+    "Courier New", "Consolas",
+)
+
+
+def pick_dot_font(families) -> str:
+    available = set(families)
+    for name in DOT_FONT_CANDIDATES:
+        if name in available:
+            return name
+    return "TkFixedFont"
 
 
 class BandiPC:
@@ -106,10 +131,13 @@ class BandiPC:
 
         families = set(tkfont.families(root))
         self.font_family = "Malgun Gothic" if "Malgun Gothic" in families else "TkDefaultFont"
+        self.overlay_font_family = pick_dot_font(families)
+        self.song_detected = False  # 곡이 감지될 때만 자막 띠를 보여준다
 
         self._build_control_window()
         self._build_overlay()
         self._apply_settings()
+        self._refresh_overlay_visibility()  # 시작 시 곡이 없으면 숨김
         self._set_status(self._initial_status())
 
         self.root.after(TICK_INTERVAL_MS, self._tick)
@@ -245,10 +273,17 @@ class BandiPC:
 
         sliders = ttk.Frame(frame)
         sliders.pack(anchor="w", **pad)
-        ttk.Label(sliders, text="글자 크기").grid(row=0, column=0, sticky="e", padx=2)
+        ttk.Label(sliders, text="글자 크기 (- / +)").grid(row=0, column=0, sticky="e", padx=2)
         self.font_size_var = tk.IntVar(value=int(self.config["font_size"]))
-        ttk.Scale(sliders, from_=14, to=36, variable=self.font_size_var, length=180,
-                  command=lambda _v: self._on_display_setting()).grid(row=0, column=1)
+        ttk.Scale(sliders, from_=10, to=32, variable=self.font_size_var, length=150,
+                  command=lambda _v: self._on_font_size_changed()).grid(row=0, column=1)
+        ttk.Button(sliders, text="-", width=3,
+                   command=lambda: self._adjust_font_size(-1)).grid(row=0, column=2, padx=1)
+        self.font_size_label_var = tk.StringVar(value=str(int(self.config["font_size"])))
+        ttk.Label(sliders, textvariable=self.font_size_label_var, width=3,
+                  anchor="center").grid(row=0, column=3)
+        ttk.Button(sliders, text="+", width=3,
+                   command=lambda: self._adjust_font_size(1)).grid(row=0, column=4, padx=1)
         ttk.Label(sliders, text="배경 투명도").grid(row=1, column=0, sticky="e", padx=2)
         self.alpha_var = tk.DoubleVar(value=float(self.config["alpha"]))
         ttk.Scale(sliders, from_=0.3, to=1.0, variable=self.alpha_var, length=180,
@@ -375,13 +410,13 @@ class BandiPC:
     def _apply_settings(self) -> None:
         size = int(self.font_size_var.get())
         self.label_original.configure(
-            font=(self.font_family, size, "bold"),
+            font=(self.overlay_font_family, size, "bold"),
             fg=COLOR_PRESETS.get(self.color_vars["color_original"].get(), "#FFFFFF"))
         self.label_translation.configure(
-            font=(self.font_family, max(11, size - 2)),
+            font=(self.overlay_font_family, max(9, size - 2)),
             fg=COLOR_PRESETS.get(self.color_vars["color_translation"].get(), "#F5E28A"))
         self.label_pronunciation.configure(
-            font=(self.font_family, max(10, size - 6)),
+            font=(self.overlay_font_family, max(8, size - 5)),
             fg=COLOR_PRESETS.get(self.color_vars["color_pronunciation"].get(), "#B8D7FF"))
         if self.show_pron_var.get():
             if not self.label_pronunciation.winfo_ismapped():
@@ -402,6 +437,7 @@ class BandiPC:
             "click_through": bool(self.click_through_var.get()),
             "auto_detect": bool(self.auto_detect_var.get()),
             "font_size": int(self.font_size_var.get()),
+            "font_size_touched": bool(self.config.get("font_size_touched")),
             "alpha": round(float(self.alpha_var.get()), 2),
             "color_original": self.color_vars["color_original"].get(),
             "color_translation": self.color_vars["color_translation"].get(),
@@ -416,8 +452,22 @@ class BandiPC:
         self._collect_config()
         self._save_config()
 
+    def _on_font_size_changed(self) -> None:
+        self.config["font_size_touched"] = True
+        self.font_size_label_var.set(str(int(self.font_size_var.get())))
+        self._on_display_setting()
+
+    def _adjust_font_size(self, delta: int) -> None:
+        size = max(10, min(32, int(self.font_size_var.get()) + delta))
+        self.font_size_var.set(size)
+        self._on_font_size_changed()
+
     def _on_overlay_visibility(self) -> None:
-        if self.overlay_visible_var.get():
+        self._refresh_overlay_visibility()
+
+    def _refresh_overlay_visibility(self) -> None:
+        """자막 띠는 (표시 켜짐) AND (곡 감지됨)일 때만 보인다."""
+        if self.overlay_visible_var.get() and self.song_detected:
             self.overlay.deiconify()
             self.overlay.attributes("-topmost", True)
             self._place_overlay()
@@ -450,6 +500,8 @@ class BandiPC:
 
     def _start_track(self, track: Track, *, manual: bool = False) -> None:
         self.track = track
+        self.song_detected = True
+        self._refresh_overlay_visibility()
         self.lines = []
         self.manual_override = manual
         self.paused_by_source = False
@@ -517,6 +569,9 @@ class BandiPC:
                 self._start_track(detection.track)
             else:
                 self.last_seen_at = now
+                if not self.song_detected:
+                    self.song_detected = True
+                    self._refresh_overlay_visibility()
                 if self.paused_by_source or self.paused_by_absence:
                     self.paused_by_source = False
                     self.paused_by_absence = False
@@ -531,6 +586,10 @@ class BandiPC:
                 self.clock.pause()
                 self.paused_by_source = True
                 self._set_status("일시정지 감지 (시계 정지)")
+            # 일시정지여도 곡이 감지된 상태이므로 자막 띠는 유지한다.
+            if self.track is not None and not self.song_detected:
+                self.song_detected = True
+                self._refresh_overlay_visibility()
             return
 
         # 아무 창도 감지되지 않음: YouTube 탭을 닫은 경우 등으로 보고
@@ -539,6 +598,8 @@ class BandiPC:
                 and now - self.last_seen_at > ABSENCE_PAUSE_SEC):
             self.clock.pause()
             self.paused_by_absence = True
+            self.song_detected = False
+            self._refresh_overlay_visibility()
             self._set_status("재생 창이 사라져 시계를 멈췄어요. Space로 수동 재개할 수 있어요.")
 
     # ------------------------------------------------------------------ 조작
@@ -553,6 +614,8 @@ class BandiPC:
         else:
             self.clock.resume()
             self.last_seen_at = time.monotonic()
+            self.song_detected = True
+            self._refresh_overlay_visibility()
             self._set_status("수동 재개")
 
     def _restart(self) -> None:
@@ -629,6 +692,10 @@ class BandiPC:
         elif key in ("h", "H"):
             self.overlay_visible_var.set(not self.overlay_visible_var.get())
             self._on_overlay_visibility()
+        elif key in ("plus", "equal", "KP_Add"):
+            self._adjust_font_size(1)
+        elif key in ("minus", "underscore", "KP_Subtract"):
+            self._adjust_font_size(-1)
 
     # ------------------------------------------------------------------ 표시 갱신
     def _tick(self) -> None:
