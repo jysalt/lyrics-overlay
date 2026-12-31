@@ -1314,16 +1314,24 @@ class AutostartTrayIconTest(unittest.TestCase):
         self.assertEqual(bandi_pc.close_action(True, False), "quit")
         self.assertEqual(bandi_pc.close_action(False, True), "quit")
 
-    def test_icon_file_and_workflow(self):
+    def test_icon_generated_at_build_and_workflow(self):
         import bandi_pc
-        icon = Path(__file__).resolve().parent.parent / "bandi.ico"
-        self.assertTrue(icon.exists())
-        # ICO 헤더: reserved(0) + type(1=icon)
-        self.assertEqual(icon.read_bytes()[:4], b"\x00\x00\x01\x00")
         self.assertEqual(bandi_pc.bundled_icon_path().name, "bandi.ico")
+        # .ico 바이너리는 저장소에 넣지 않고 빌드 시 PNG에서 생성한다.
+        try:
+            import make_icon
+        except ImportError:
+            make_icon = None
+        if make_icon is not None:
+            with tempfile.TemporaryDirectory() as tmp:
+                icon = make_icon.make_icon(output=Path(tmp) / "bandi.ico")
+                # ICO 헤더: reserved(0) + type(1=icon)
+                self.assertEqual(icon.read_bytes()[:4], b"\x00\x00\x01\x00")
         workflow = (Path(__file__).resolve().parents[2]
                     / ".github" / "workflows" / "build-pc-exe.yml")
         text = workflow.read_text(encoding="utf-8")
+        self.assertIn('"Pillow>=10,<12"', text)
+        self.assertIn("python pc/make_icon.py", text)
         self.assertIn("--icon pc/bandi.ico", text)
         self.assertIn('--add-data "pc/bandi.ico;."', text)
 
