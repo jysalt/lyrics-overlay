@@ -7,7 +7,8 @@ Windows Media Session(WinRT) API는 winsdk 등 외부 패키지가 필요하므�
 
 감지 대상 창 제목 규칙:
 - Spotify 데스크톱 앱: 재생 중 "아티스트 - 곡", 일시정지 시 "Spotify"(등)
-- 브라우저 YouTube Music: "제목 - YouTube Music" (일반 YouTube 영상은 감지하지 않음)
+- 브라우저 YouTube Music: "곡 | YouTube Music", "곡 - YouTube Music"
+  (창 제목 뒤 브라우저 이름 접미사 허용, 일반 YouTube 영상은 감지하지 않음)
 - VLC: "파일명/제목 - VLC media player"
 - foobar2000 / MusicBee / AIMP: "아티스트 - 곡" 형태
 """
@@ -44,6 +45,13 @@ _SPOTIFY_IDLE_TITLES = {"spotify", "spotify premium", "spotify free"}
 _NOTIFICATION_PREFIX_RE = re.compile(r"^\(\d+\)\s*")
 _QUOTED_TITLE_RE = re.compile(r"^(.+?)\s+['‘\"](.+?)['’\"](?:\s|\(|\[|$)")
 _AUDIO_EXT_RE = re.compile(r"\.(mp3|flac|wav|m4a|ogg|opus|aac|wma)$", re.IGNORECASE)
+# 실제 탭 제목은 "YELLOW GHOST | YouTube Music"처럼 '|' 구분자를 쓰고,
+# 창 제목에는 뒤에 " - 웨일" 같은 브라우저 이름이 붙을 수 있다.
+_YOUTUBE_MUSIC_RE = re.compile(
+    r"^(?P<inner>.+?)\s*[-|–—]\s*YouTube Music(?:\s*[-|–—]\s*.+)?$",
+    re.IGNORECASE,
+)
+_YOUTUBE_MUSIC_IDLE = {"youtube music", "홈", "home", "탐색", "explore", "보관함", "library"}
 
 
 def _split_artist_title(text: str) -> tuple[str, str]:
@@ -93,10 +101,11 @@ def parse_window_title(title: str, process_name: str = "") -> Detection | None:
 
     # --- YouTube Music (브라우저 탭 제목) ---
     # 일반 YouTube 영상("... - YouTube")은 노래 감상용이 아니므로 무시한다.
-    suffix, source = " - YouTube Music", "youtube_music"
-    if text.endswith(suffix):
-        inner = text[: -len(suffix)].strip()
-        if not inner or inner.lower() == "youtube music":
+    source = "youtube_music"
+    m = _YOUTUBE_MUSIC_RE.match(text)
+    if m or re.fullmatch(r"YouTube Music(?:\s*[-|–—]\s*.+)?", text, re.IGNORECASE):
+        inner = m.group("inner").strip() if m else ""
+        if not inner or inner.lower() in _YOUTUBE_MUSIC_IDLE:
             return Detection(track=None, source=source, playing=False, raw_title=raw)
         artist, song = _parse_youtube_title(inner)
         if not song:

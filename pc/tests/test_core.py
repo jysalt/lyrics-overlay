@@ -105,6 +105,25 @@ class DetectParseTest(unittest.TestCase):
         d = detect_mod.parse_window_title("Song - Artist - YouTube Music", "msedge.exe")
         self.assertEqual(d.source, "youtube_music")
 
+        # 실제 탭 제목 형식: "곡 | YouTube Music" (+ 창 제목의 브라우저 접미사)
+        d = detect_mod.parse_window_title("YELLOW GHOST | YouTube Music", "whale.exe")
+        self.assertEqual(d.source, "youtube_music")
+        self.assertTrue(d.playing)
+        self.assertEqual((d.track.artist, d.track.title), ("", "YELLOW GHOST"))
+
+        d = detect_mod.parse_window_title(
+            "YELLOW GHOST | YouTube Music - 웨일", "whale.exe")
+        self.assertEqual(d.track.title, "YELLOW GHOST")
+
+        d = detect_mod.parse_window_title(
+            "Kenshi Yonezu - YELLOW GHOST | YouTube Music - Google Chrome", "chrome.exe")
+        self.assertEqual((d.track.artist, d.track.title),
+                         ("Kenshi Yonezu", "YELLOW GHOST"))
+
+        idle = detect_mod.parse_window_title("YouTube Music - 웨일", "whale.exe")
+        self.assertFalse(idle.playing)
+        self.assertIsNone(idle.track)
+
         home = detect_mod.parse_window_title("YouTube", "chrome.exe")
         self.assertIsNone(home)  # 접미사가 없으면 음악 창으로 보지 않음
 
