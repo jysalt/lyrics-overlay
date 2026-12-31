@@ -12,8 +12,11 @@ Android 반디가사의 PC 버전입니다. Windows에서 재생 중인 곡을 �
   원문을 먼저 표시하고, 번역은 청크 단위로 병렬 호출해 끝난 부분부터
   차례로 바꿔 표시합니다. 반복되는 후렴 줄은 한 번만 번역하고, 한글
   발음은 표시 설정이 켜져 있을 때만 생성합니다 (꺼져 있으면 번역이 빠름)
-- **표준 라이브러리만 사용**합니다. `pip install` 할 것이 없습니다.
-  (tkinter GUI + urllib 네트워크 + ctypes Win32 호출)
+- exe에는 GSMTC 네이티브 조회용 `winrt-Windows.Media.Control`이 포함됩니다.
+  소스로 실행할 때 이 패키지가 없으면 상주 PowerShell 조회로 폴백하므로,
+  따로 `pip install` 하지 않아도 동작합니다. 네이티브 경로를 쓰려면
+  `pip install "winrt-Windows.Media.Control>=3.2,<4"`를 설치하세요.
+  (그 외 tkinter GUI + urllib 네트워크 + ctypes Win32 호출)
 
 ## 실행법 (Windows)
 
@@ -73,8 +76,9 @@ Android 반디가사의 PC 버전입니다. Windows에서 재생 중인 곡을 �
 감지가 안 되면 제어 창의 **감지 진단** 한 줄을 보세요. 일반 YouTube 영상이
 감지 대상에서 제외된 것인지, 미디어 세션(GSMTC) 조회가 실패해 창 제목
 감지로만 동작 중인지, 세션은 있는데 재생 중인 게 없는지를 보여줍니다.
-GSMTC 조회 실패면 괄호 안에 사유(`exit_code`/`timeout`/`empty_line`/
-`stderr` 등)도 함께 표시됩니다. `timeout`이면 마지막 초기화 단계
+GSMTC 조회 실패면 괄호 안에 사유(`winrt_timeout`/`winrt_error`, PowerShell
+폴백에서는 `exit_code`/`timeout`/`empty_line`/`stderr` 등)도 함께 표시됩니다.
+PowerShell 폴백에서 `timeout`이면 마지막 초기화 단계
 (`gsmtc_stage: script_start`/`init_addtype`/`init_type`/`init_request`)도
 같이 보이므로, 어느 단계에서 멈췄는지 알 수 있습니다.
 참고로 GSMTC 세션이 잡히는 환경에서는 브라우저 재생 세션이 소스 구분 없이
@@ -121,8 +125,10 @@ Windows 미디어 세션(GSMTC)으로 **실제 재생 위치**를 0.5초마다 �
 다른 창을 띄워도 그 창이 가로채지 않습니다. 창 제목에서 아티스트/곡이
 뒤집혀 파싱돼도 같은 곡으로 인정하고, GSMTC가 재생을 확인 중인 곡은
 창 제목 판정으로 재시작하지 않습니다 (재시작하면 번역이 처음부터 다시
-돌고 시계가 리셋돼 싱크가 다른 구간을 가리킵니다). GSMTC 조회는 UTF-8로 고정된
-상주 PowerShell이 담당하며, 계속 실패하면 잠시 쉬었다 재시도합니다.
+돌고 시계가 리셋돼 싱크가 다른 구간을 가리킵니다). GSMTC 조회는 winrt
+네이티브 바인딩이 담당하고(exe에 포함), 패키지가 없는 소스 실행 환경에서는
+UTF-8로 고정된 상주 PowerShell로 폴백합니다. 계속 실패하면 잠시 쉬었다
+재시도합니다.
 GSMTC를 못 읽는 환경에서는 창 제목 감지 + 경과 시간
 추정으로 폴백하며, 그 경우 곡 중간 시작 시 싱크가 어긋날 수 있습니다.
 수동 보정은 `[` `]`, `N`(다음 줄 시작에 맞추기)으로 할 수 있습니다.
@@ -134,7 +140,7 @@ GSMTC를 못 읽는 환경에서는 창 제목 감지 + 경과 시간
 | `bandi_pc.py` | 진입점, 제어 창 + 자막 오버레이 (tkinter) |
 | `lyrics_core.py` | LRC 파싱, LRCLIB 조회, Gemini 번역, 캐시, 재생 시계 |
 | `detect.py` | Win32 창 제목 감지/파싱 (보조 감지) |
-| `media_session.py` | GSMTC 전체 세션 조회 (배경 재생 감지, 실제 위치/정지 판단) |
+| `media_session.py` | GSMTC 전체 세션 조회 (winrt 네이티브 우선, PowerShell 폴백) |
 | `run.bat` | Windows 더블클릭 실행 |
 | `tests/test_core.py` | 단위 테스트 (네트워크 목 사용, 오프라인 가능) |
 

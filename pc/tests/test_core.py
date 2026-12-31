@@ -708,6 +708,143 @@ class MediaSessionReaderTest(unittest.TestCase):
         reader.close()  # 두 번 닫아도 오류 없음
 
 
+class WinRTMediaSessionTest(unittest.TestCase):
+    """winrt 네이티브 백엔드: 변환, 폴백 선택, 타임아웃."""
+
+    def _fake_types(self, sessions):
+        import asyncio
+        from datetime import datetime, timedelta, timezone
+        from enum import Enum
+
+        class Status(Enum):
+            PLAYING = 4
+            PAUSED = 5
+
+        class Props:
+            def __init__(self, title, artist):
+                self.title = title
+                self.artist = artist
+
+        class Timeline:
+            def __init__(self, position_sec, end_sec, age_sec=0):
+                self.position = timedelta(seconds=position_sec)
+                self.end_time = timedelta(seconds=end_sec)
+                self.last_updated_time = (
+                    datetime.now(timezone.utc) - timedelta(seconds=age_sec))
+
+        class Playback:
+            def __init__(self, status):
+                self.playback_status = status
+
+        class Session:
+            def __init__(self, title, artist, status, position, end,
+                         age=0, app_id="browser", broken=False):
+                self._props = Props(title, artist)
+                self._timeline = Timeline(position, end, age)
+                self._playback = Playback(status)
+                self.source_app_user_model_id = app_id
+                self._broken = broken
+
+            async def try_get_media_properties_async(self):
+                if self._broken:
+                    raise RuntimeError("boom")
+                return self._props
+
+            def get_timeline_properties(self):
+                return self._timeline
+
+            def get_playback_info(self):
+                return self._playback
+
+        class Manager:
+            def get_sessions(self):
+                return sessions
+
+        manager = Manager()
+
+        class ManagerType:
+            @staticmethod
+            async def request_async():
+                return manager
+
+        return ManagerType, Status, Session, manager, asyncio
+
+    def test_native_sessions_converted_with_age_compensation(self):
+        import media_session
+        manager_type, status, session_cls, manager, asyncio = \
+            self._fake_types([])
+        sessions = [
+            session_cls("Lemon", "Kenshi Yonezu", status.PLAYING,
+                        100, 257, age=2, app_id="whale"),
+            session_cls("Paused", "A", status.PAUSED, 10, 200, age=30),
+            session_cls("", "B", status.PLAYING, 0, 100),
+            session_cls("Broken", "C", status.PLAYING, 0, 100,
+                        broken=True),
+        ]
+        manager.get_sessions = lambda: sessions
+        returned_manager, result = asyncio.run(
+            media_session._read_winrt_sessions(
+                manager_type, status))
+        self.assertIs(returned_manager, manager)
+        self.assertEqual([s.title for s in result], ["Lemon", "Paused"])
+        # 재생 중: last_updated 이후 2초만큼 위치 보정
+        self.assertGreaterEqual(result[0].position_ms, 101_500)
+        self.assertLessEqual(result[0].position_ms, 102_500)
+        self.assertEqual(result[0].end_ms, 257_000)
+        self.assertEqual(result[0].source_app, "whale")
+        self.assertTrue(result[0].playing)
+        # 일시정지: 나이 보정 없음
+        self.assertEqual(result[1].position_ms, 10_000)
+        self.assertFalse(result[1].playing)
+
+    def test_factory_prefers_winrt_and_falls_back_to_powershell(self):
+        import media_session
+        manager_type, status, _session, _manager, _asyncio = \
+            self._fake_types([])
+        with mock.patch.object(
+                media_session, "_load_winrt_control",
+                return_value=(manager_type, status)):
+            reader = media_session.create_media_session_reader()
+            self.assertIsInstance(
+                reader, media_session.WinRTMediaSessionReader)
+            self.assertEqual(reader.backend, "winrt")
+            reader.close()
+        with mock.patch.object(
+                media_session, "_load_winrt_control", return_value=None):
+            reader = media_session.create_media_session_reader()
+            self.assertIsInstance(reader, media_session.MediaSessionReader)
+            self.assertEqual(reader.backend, "powershell")
+            reader.close()
+
+    def test_native_timeout_backs_off(self):
+        import asyncio
+        import media_session
+
+        class Status:
+            PLAYING = 4
+
+        class ManagerType:
+            @staticmethod
+            async def request_async():
+                await asyncio.sleep(1)
+
+        reader = media_session.WinRTMediaSessionReader(
+            ManagerType, Status)
+        self.assertIsNone(reader.read_all(timeout_sec=0.01))
+        self.assertIn("winrt_timeout", reader.last_error)
+        # 백오프 중에는 바로 실패로 돌려준다
+        self.assertIsNone(reader.read_all(timeout_sec=0.01))
+        reader.close()
+        reader.close()
+
+    def test_workflow_bundles_winrt(self):
+        workflow = (Path(__file__).resolve().parents[2]
+                    / ".github" / "workflows" / "build-pc-exe.yml")
+        text = workflow.read_text(encoding="utf-8")
+        self.assertIn("winrt-Windows.Media.Control", text)
+        self.assertIn("--collect-all winrt", text)
+
+
 class MediaSessionHardeningTest(unittest.TestCase):
     """제미나이 검토 반영: UTF-8 고정, 초기화 1회, 타임아웃, 백오프."""
 
@@ -728,9 +865,9 @@ class MediaSessionHardeningTest(unittest.TestCase):
                       "init_request", "init_done"):
             self.assertIn(stage, script)
         self.assertIn("gsmtc_stage", script)
-        # STA 교착 방지: 단발/상주 호출 모두 -MTA
+        # STA 교착 방지: PowerShell 폴백 상주 호출은 -MTA
         source = Path(media_session.__file__).read_text(encoding="utf-8")
-        self.assertEqual(source.count('"-MTA"'), 2)
+        self.assertEqual(source.count('"-MTA"'), 1)
         # 무기한 대기가 없어야 한다 (세션별 타임아웃)
         self.assertNotIn("Wait(-1)", script)
         self.assertIn("Wait($timeoutMs)", script)

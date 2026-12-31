@@ -73,7 +73,7 @@ DEFAULT_CONFIG = {
 
 DETECT_INTERVAL_MS = 1200  # 창 제목 감지(백업 경로). 위치 싱크는 GSMTC가 담당
 # GSMTC 실제 재생 위치 폴링. 구간 이동(seek)이 가사에 빨리 따라오도록
-# 짧게 둔다. 상주 PowerShell 조회라 폴링마다 프로세스를 띄우지 않는다.
+# 짧게 둔다. winrt 네이티브(없으면 상주 PowerShell) 조회라 가볍다.
 MEDIA_POLL_SEC = 0.5
 # GSMTC 실제 위치와 시계가 이만큼 벌어지면 교정한다. 예전 1.5초 기준은
 # 감지 지연(최대 1.2초)으로 생긴 초기 오차를 그대로 남겨 곡 내내 틀어졌다.
@@ -451,7 +451,8 @@ class BandiPC:
         self._set_status(self._initial_status())
 
         self.media_queue: queue.Queue = queue.Queue()
-        self.media_reader = media_mod.MediaSessionReader()
+        # winrt 네이티브 우선, 패키지가 없으면 PowerShell 폴백.
+        self.media_reader = media_mod.create_media_session_reader()
         # 폴링 스레드는 여기서 딱 1개만 만든다. (_tick에서 만들면 0.2초마다 늘어남)
         threading.Thread(target=self._media_poll_loop, daemon=True,
                          name="media-poll").start()
@@ -1215,7 +1216,7 @@ class BandiPC:
         if not track.title:
             return
         self._gsmtc_absent_since = None
-        # 위치값은 PowerShell이 계산한 시점 기준이라, 전송/큐/틱 동안
+        # 위치값은 GSMTC가 계산한 시점 기준이라, 전송/큐/틱 동안
         # 지난 시간만큼 더해 현재 위치로 보정한다.
         position_ms = session.effective_position_ms()
         action = session_action(session.playing, same_track(self.track, track))
@@ -1497,6 +1498,7 @@ def main(argv: list[str]) -> int:
     if "--self-check" in argv:
         print(f"platform={sys.platform}")
         print(f"auto-detect available={detect_mod.detection_available()}")
+        print(f"gsmtc backend={media_mod.media_backend_name()}")
         print(f"data dir={default_data_dir()}")
         print(f"gemini key from env={'yes' if os.environ.get('GEMINI_API_KEY') else 'no'}")
         return 0

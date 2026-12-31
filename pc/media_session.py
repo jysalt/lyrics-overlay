@@ -9,21 +9,24 @@ Spotify 등이 등록하는 실제 재생 위치/상태를 제공한다.
 그 세션이 선택되지 않아 감지가 안 된다(음악 창을 포커스해야만 감지됨).
 그래서 GetSessions()로 전체 세션을 읽어 재생 중인 세션을 고른다.
 
-WinRT를 ctypes COM으로 직접 부르는 건 취약해서, Windows에 기본 포함된
-PowerShell의 WinRT 프로젝션으로 읽는다. 폴링마다 PowerShell을 새로 띄우면
-.NET/WinRT 로드 비용이 반복되므로, MediaSessionReader가 프로세스 1개를
-상주시켜 stdin 한 줄 요청 → stdout 한 줄 JSON 응답으로 재사용한다.
-실패하면 None을 돌려줘 호출 쪽이 창 제목 감지로 폴백한다. 외부 패키지는 필요 없다.
+exe에는 pywinrt(`winrt-Windows.Media.Control`)를 포함해 네이티브로 읽는다.
+소스 실행 환경에 winrt 패키지가 없으면 Windows에 기본 포함된 PowerShell의
+WinRT 프로젝션으로 폴백한다. PowerShell 경로는 폴링마다 프로세스를 새로
+띄우지 않도록 MediaSessionReader가 프로세스 1개를 상주시켜 stdin 한 줄
+요청 → stdout 한 줄 JSON 응답으로 재사용한다.
+실패하면 None을 돌려줘 호출 쪽이 창 제목 감지로 폴백한다.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 import sys
 import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 # 인코딩을 양쪽 모두 UTF-8로 고정한다. 한국어 Windows 기본값(CP949)으로
 # 통신하면 일본어·악센트·이모지가 섞인 곡에서 디코딩이 깨져 조회가
@@ -126,7 +129,6 @@ try {
 }
 }
 """
-_PS_SCRIPT = _PS_FUNCTION + "\nGet-SessionsJson\n"
 # 상주 모드: stdin 한 줄마다 JSON 한 줄 응답. 초기화는 첫 요청 때
 # Get-SessionsJson 안에서 1회만 한다. 루프 진입 전에 미리 초기화하면
 # 실패 시 5초 대기가 두 번 겹쳐 첫 조회 타임아웃(15초)을 다 태운다.
@@ -230,6 +232,127 @@ def parse_session_json(text: str) -> MediaSession | None:
     return sessions[0]
 
 
+def _pick_session(sessions: list[MediaSession] | None) -> MediaSession | None:
+    if not sessions:
+        return None
+    for session in sessions:
+        if session.playing:
+            return session
+    return sessions[0]
+
+
+# None = 아직 확인 안 함, False = 사용 불가, tuple = (매니저 타입, 상태 타입)
+_WINRT_CONTROL_CACHE = None
+
+
+def _load_winrt_control():
+    """pywinrt의 Windows.Media.Control 타입을 불러온다.
+
+    패키지가 없거나 DLL 로드에 실패하면 False를 돌려줘 PowerShell
+    폴백을 쓰게 한다. exe 빌드에서는 워크플로가 패키지를 설치하고
+    PyInstaller --collect-all winrt로 함께 묶는다.
+    """
+    global _WINRT_CONTROL_CACHE
+    if _WINRT_CONTROL_CACHE is not None:
+        return _WINRT_CONTROL_CACHE or None
+    if sys.platform != "win32":
+        _WINRT_CONTROL_CACHE = False
+        return None
+    try:
+        from winrt.windows.media.control import (
+            GlobalSystemMediaTransportControlsSessionManager,
+            GlobalSystemMediaTransportControlsSessionPlaybackStatus,
+        )
+    except (ImportError, OSError):
+        _WINRT_CONTROL_CACHE = False
+        return None
+    _WINRT_CONTROL_CACHE = (
+        GlobalSystemMediaTransportControlsSessionManager,
+        GlobalSystemMediaTransportControlsSessionPlaybackStatus,
+    )
+    return _WINRT_CONTROL_CACHE
+
+
+def media_backend_name() -> str:
+    """현재 환경에서 쓸 GSMTC 백엔드 이름 (진단/self-check용)."""
+    return "winrt" if _load_winrt_control() else "powershell"
+
+
+def _duration_ms(value) -> int:
+    """WinRT TimeSpan(timedelta로 투영됨)을 밀리초로 바꾼다."""
+    try:
+        if hasattr(value, "total_seconds"):
+            return max(0, int(value.total_seconds() * 1000))
+        return max(0, int(value))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _datetime_epoch_ms(value) -> int:
+    """WinRT DateTime(datetime으로 투영됨)을 epoch ms로 바꾼다."""
+    if not isinstance(value, datetime):
+        return 0
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    try:
+        return int(value.timestamp() * 1000)
+    except (OverflowError, OSError, ValueError):
+        return 0
+
+
+async def _read_winrt_sessions(manager_type, playback_status_type,
+                               manager=None):
+    """winrt 네이티브로 전체 세션을 읽는다. (매니저, 세션 목록) 반환.
+
+    매니저는 재사용할 수 있게 함께 돌려준다. 세션 하나가 이상하거나
+    메타데이터 조회가 멈춰도 그 세션만 건너뛰고 나머지는 계속 읽는다.
+    """
+    if manager is None:
+        manager = await manager_type.request_async()
+    if manager is None:
+        return None, []
+    sessions = []
+    for session in manager.get_sessions():
+        try:
+            props = await asyncio.wait_for(
+                session.try_get_media_properties_async(), timeout=1.5)
+            title = str(getattr(props, "title", "") or "").strip()
+            if not title:
+                continue
+            timeline = session.get_timeline_properties()
+            playback = session.get_playback_info()
+            status = getattr(playback, "playback_status", None)
+            playing = (
+                status == getattr(playback_status_type, "PLAYING", None)
+                or str(status).endswith("PLAYING")
+                or str(status) == "Playing"
+            )
+            position_ms = _duration_ms(getattr(timeline, "position", 0))
+            captured_ms = int(time.time() * 1000)
+            if playing:
+                # position은 last_updated_time 시점 값이라, 그 뒤 지난
+                # 시간만큼 더해야 현재 위치가 된다 (PowerShell 경로와 동일).
+                updated_ms = _datetime_epoch_ms(
+                    getattr(timeline, "last_updated_time", None))
+                age_ms = captured_ms - updated_ms if updated_ms else 0
+                if 0 < age_ms < 3_600_000:
+                    position_ms += age_ms
+            sessions.append(MediaSession(
+                title=title,
+                artist=str(getattr(props, "artist", "") or "").strip(),
+                playing=playing,
+                position_ms=position_ms,
+                end_ms=_duration_ms(getattr(timeline, "end_time", 0)),
+                captured_epoch_ms=captured_ms,
+                source_app=str(
+                    getattr(session, "source_app_user_model_id", "")
+                    or "").strip(),
+            ))
+        except Exception:
+            continue  # 세션 하나가 이상해도 나머지 세션은 계속 읽는다
+    return manager, sessions
+
+
 # 첫 조회는 PowerShell/.NET/WinRT 콜드 스타트(백신 검사 포함)가 겹쳐
 # 오래 걸릴 수 있다. 짧은 타임아웃으로 죽이면 다시 띄우는 악순환이 된다.
 FIRST_READ_TIMEOUT_SEC = 15.0
@@ -252,24 +375,102 @@ def backoff_delay_sec(consecutive_failures: int) -> float:
                BACKOFF_BASE_SEC * (2 ** (consecutive_failures - 1)))
 
 
+class WinRTMediaSessionReader:
+    """pywinrt 네이티브 바인딩으로 GSMTC를 반복 조회한다.
+
+    PowerShell 상주 프로세스의 콜드 스타트/인코딩/STA 교착 문제를 피한다.
+    폴링 스레드 1개에서만 쓰는 것을 전제로 하되, 락으로 동시 호출도 막는다.
+    이벤트 루프와 세션 매니저는 재사용하고, 실패하면 매니저를 버려 다음
+    조회에서 새로 요청한다.
+    """
+
+    backend = "winrt"
+
+    def __init__(self, manager_type=None, playback_status_type=None) -> None:
+        if manager_type is None or playback_status_type is None:
+            loaded = _load_winrt_control()
+            if loaded is None:
+                raise ImportError("winrt Windows.Media.Control unavailable")
+            manager_type, playback_status_type = loaded
+        self._manager_type = manager_type
+        self._playback_status_type = playback_status_type
+        self._manager = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._lock = threading.Lock()
+        self._consecutive_failures = 0
+        self._next_attempt_at = 0.0
+        self.last_error = ""
+
+    def _register_failure(self, kind: str, detail: str = "") -> None:
+        self._consecutive_failures += 1
+        self._next_attempt_at = (time.monotonic()
+                                 + backoff_delay_sec(self._consecutive_failures))
+        text = kind if not detail else f"{kind}: {detail}"
+        self.last_error = " ".join(text.split())[:300]
+        # 깨진 매니저를 계속 재사용하지 않는다.
+        self._manager = None
+
+    def read_all(self, timeout_sec: float = DEFAULT_READ_TIMEOUT_SEC
+                 ) -> list[MediaSession] | None:
+        """전체 미디어 세션 목록. 조회 실패면 None, 재생 없음이면 []."""
+        with self._lock:
+            if time.monotonic() < self._next_attempt_at:
+                return None
+            if self._loop is None or self._loop.is_closed():
+                self._loop = asyncio.new_event_loop()
+            try:
+                self._manager, sessions = self._loop.run_until_complete(
+                    asyncio.wait_for(
+                        _read_winrt_sessions(
+                            self._manager_type,
+                            self._playback_status_type,
+                            self._manager,
+                        ),
+                        timeout=timeout_sec,
+                    ))
+            except asyncio.TimeoutError:
+                self._register_failure("winrt_timeout", f"{timeout_sec:.1f}s")
+                return None
+            except Exception as exc:
+                self._register_failure(
+                    "winrt_error", f"{type(exc).__name__}: {exc}")
+                return None
+            self._consecutive_failures = 0
+            self._next_attempt_at = 0.0
+            self.last_error = ""
+            return sessions
+
+    def read(self, timeout_sec: float = DEFAULT_READ_TIMEOUT_SEC
+             ) -> MediaSession | None:
+        """단일 세션 (호환용). 재생 중인 세션을 우선한다."""
+        return _pick_session(self.read_all(timeout_sec=timeout_sec))
+
+    def close(self) -> None:
+        """이벤트 루프를 닫는다. 여러 번 불러도 안전하다."""
+        with self._lock:
+            self._manager = None
+            loop, self._loop = self._loop, None
+            if loop is not None and not loop.is_closed():
+                loop.close()
+
+
+def create_media_session_reader():
+    """winrt가 있으면 네이티브, 없으면 PowerShell 폴백 리더를 만든다."""
+    loaded = _load_winrt_control()
+    if loaded is not None:
+        return WinRTMediaSessionReader(*loaded)
+    return MediaSessionReader()
+
+
 def read_media_session(timeout_sec: float = 8.0) -> MediaSession | None:
     """현재 미디어 세션 1개. Windows 아니거나 실패하면 None."""
     if sys.platform != "win32":
         return None
+    reader = create_media_session_reader()
     try:
-        # 인라인 -Command라 실행 정책 우회는 필요 없다.
-        proc = subprocess.run(
-            ["powershell.exe", "-MTA", "-NoProfile", "-NonInteractive",
-             "-Command", _PS_SCRIPT],
-            capture_output=True, text=True, encoding="utf-8",
-            errors="replace", timeout=timeout_sec,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if proc.returncode != 0:
-        return None
-    return parse_session_json(proc.stdout)
+        return reader.read(timeout_sec=timeout_sec)
+    finally:
+        reader.close()
 
 
 class MediaSessionReader:
@@ -280,6 +481,8 @@ class MediaSessionReader:
     None을 돌려줘 창 제목 감지로 폴백한다. 스레드 1개에서만 쓰는 것을 전제로
     하되, 락으로 동시 호출도 막는다.
     """
+
+    backend = "powershell"
 
     def __init__(self) -> None:
         self._proc: subprocess.Popen | None = None
@@ -459,13 +662,7 @@ class MediaSessionReader:
     def read(self, timeout_sec: float = DEFAULT_READ_TIMEOUT_SEC
              ) -> MediaSession | None:
         """단일 세션 (호환용). 재생 중인 세션을 우선한다."""
-        sessions = self.read_all(timeout_sec=timeout_sec)
-        if not sessions:
-            return None
-        for session in sessions:
-            if session.playing:
-                return session
-        return sessions[0]
+        return _pick_session(self.read_all(timeout_sec=timeout_sec))
 
     def close(self) -> None:
         """프로세스를 끝내고 파이프까지 정리한다. 여러 번 불러도 안전하다.
