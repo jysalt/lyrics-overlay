@@ -181,14 +181,30 @@ def parse_window_title(title: str, process_name: str = "",
     return None
 
 
-def choose_detection(detections: list[Detection]) -> Detection | None:
-    """여러 창 중 하나 선택: 재생 중 > 일시정지 신호, 포그라운드, 소스 우선순위.
+def _same_track(a, b) -> bool:
+    """소스가 달라도 같은 곡인지. (bandi_pc.same_track와 같은 기준)"""
+    if a is None or b is None:
+        return False
+    if a.title.strip().lower() != b.title.strip().lower():
+        return False
+    aa, bb = a.artist.strip().lower(), b.artist.strip().lower()
+    return not aa or not bb or aa == bb or aa in bb or bb in aa
 
-    포그라운드(지금 보고 있는 창)를 소스 우선순위보다 앞에 둬서, Spotify가
-    백그라운드에서 재생 중이어도 앞에 띄운 창의 가사가 나오게 한다.
+
+def choose_detection(detections: list[Detection], current=None) -> Detection | None:
+    """여러 창 중 하나 선택: 현재 재생 곡 유지 > 재생 중 > 포그라운드 > 우선순위.
+
+    current(지금 재생 중인 곡)가 감지 목록에도 재생 중으로 있으면, 다른
+    창을 포그라운드로 띄웠다는 이유만으로 그 창이 곡을 가로채지 않는다.
+    현재 곡이 없을 때만 포그라운드(지금 보고 있는 창)를 소스 우선순위보다
+    앞에 둬서, 앞에 띄운 창의 가사가 나오게 한다.
     """
     if not detections:
         return None
+    if current is not None:
+        for detection in detections:
+            if detection.playing and _same_track(current, detection.track):
+                return detection
     return sorted(
         detections,
         key=lambda d: (
@@ -207,6 +223,43 @@ def choose_detection(detections: list[Detection]) -> Detection | None:
 _PROCESS_NAME_CACHE: dict[int, str] = {}
 
 
+def _declare_win32_signatures(user32, kernel32, enum_proc_type) -> None:
+    """Win32 함수 argtypes/restype 명시.
+
+    선언이 없으면 ctypes가 반환값을 32비트 c_int로 취급해, 64비트
+    Windows에서 HWND/HANDLE 포인터가 잘려 프로세스명 조회나 창 상태
+    판별이 조용히 실패할 수 있다.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.EnumWindows.argtypes = [enum_proc_type, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.IsIconic.restype = wintypes.BOOL
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR,
+                                       ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+    user32.GetWindowThreadProcessId.argtypes = [
+        wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL,
+                                      wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD)]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+
 def list_window_titles() -> list[tuple[str, str, bool]]:
     """[(창 제목, 프로세스 파일명, 포그라운드 여부)]. 실패/비Windows면 []."""
     if sys.platform != "win32":
@@ -217,6 +270,8 @@ def list_window_titles() -> list[tuple[str, str, bool]]:
 
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
+        enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        _declare_win32_signatures(user32, kernel32, enum_proc)
         foreground = user32.GetForegroundWindow()
         results: list[tuple[str, str, bool]] = []
 
@@ -244,8 +299,6 @@ def list_window_titles() -> list[tuple[str, str, bool]]:
                 return ""
             finally:
                 kernel32.CloseHandle(handle)
-
-        enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
         def callback(hwnd, _lparam):
             # 창 하나에서 오류가 나도 열거 전체가 중단되면 안 된다.
@@ -309,8 +362,12 @@ def window_diagnosis(titles, detection: Detection | None,
 
 
 def detect_with_diagnosis(include_youtube: bool = False,
-                          titles=None) -> tuple[Detection | None, str]:
-    """현재 곡 감지 + 진단 한 줄. 창 열거는 한 번만 한다."""
+                          titles=None, current=None) -> tuple[Detection | None, str]:
+    """현재 곡 감지 + 진단 한 줄. 창 열거는 한 번만 한다.
+
+    current는 지금 재생 중인 곡(있으면). 다른 포그라운드 창이 그 곡을
+    가로채지 않게 choose_detection에 넘긴다.
+    """
     if titles is None:
         titles = list_window_titles()
     detections = []
@@ -323,7 +380,7 @@ def detect_with_diagnosis(include_youtube: bool = False,
         if detection is not None:
             detection.foreground = is_foreground
             detections.append(detection)
-    chosen = choose_detection(detections)
+    chosen = choose_detection(detections, current=current)
     return chosen, window_diagnosis(titles, chosen, include_youtube)
 
 

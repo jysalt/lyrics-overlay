@@ -178,6 +178,39 @@ class DetectParseTest(unittest.TestCase):
         chosen = detect_mod.choose_detection([spotify, youtube])
         self.assertEqual(chosen.source, "youtube_music")
 
+    def test_choose_keeps_current_track_over_foreground(self):
+        # 재생 중인 현재 곡은 다른 포그라운드 창이 가로채지 않는다.
+        spotify = detect_mod.parse_window_title("A - One", "Spotify.exe")
+        youtube = detect_mod.parse_window_title("B - Two - YouTube Music", "chrome.exe")
+        youtube.foreground = True
+        current = core.Track(title="One", artist="A", source="spotify")
+        chosen = detect_mod.choose_detection([spotify, youtube], current=current)
+        self.assertEqual(chosen.source, "spotify")
+        # 현재 곡이 감지 목록에 없으면 기존대로 포그라운드를 고른다.
+        other = core.Track(title="Gone", artist="Z", source="spotify")
+        chosen = detect_mod.choose_detection([spotify, youtube], current=other)
+        self.assertEqual(chosen.source, "youtube_music")
+
+    def test_win32_signatures_declared(self):
+        # 64비트에서 HWND/HANDLE이 잘리지 않게 argtypes/restype가 선언돼야 한다.
+        import ctypes
+        from types import SimpleNamespace
+
+        def fake_fn():
+            return SimpleNamespace(argtypes=None, restype=None)
+
+        user32 = SimpleNamespace(**{name: fake_fn() for name in (
+            "GetForegroundWindow", "EnumWindows", "IsWindowVisible",
+            "IsIconic", "GetWindowTextLengthW", "GetWindowTextW",
+            "GetWindowThreadProcessId")})
+        kernel32 = SimpleNamespace(**{name: fake_fn() for name in (
+            "OpenProcess", "QueryFullProcessImageNameW", "CloseHandle")})
+        detect_mod._declare_win32_signatures(user32, kernel32, object)
+        self.assertIs(user32.GetForegroundWindow.restype, ctypes.wintypes.HWND)
+        self.assertIs(kernel32.OpenProcess.restype, ctypes.wintypes.HANDLE)
+        self.assertTrue(user32.EnumWindows.argtypes)
+        self.assertTrue(kernel32.CloseHandle.argtypes)
+
     def test_non_windows_fallback(self):
         if sys.platform != "win32":
             self.assertEqual(detect_mod.list_window_titles(), [])
@@ -395,6 +428,14 @@ class OverlayWindowStyleTest(unittest.TestCase):
             path.write_text(json.dumps({"overlay_visible": False}), encoding="utf-8")
             self.assertFalse(bandi_pc.load_config(path)["overlay_visible"])
 
+    def test_noactivate_kept(self):
+        # 자막을 건드려도 제어 창 포커스(단축키)를 뺏지 않는다.
+        import bandi_pc
+        style = bandi_pc.overlay_exstyle(0, click_through=False)
+        self.assertTrue(style & bandi_pc.WS_EX_NOACTIVATE)
+        # GSMTC 세션 일시 누락(폴링 1~2회)으로 숨기지 않게 유예가 넉넉해야 한다.
+        self.assertGreaterEqual(bandi_pc.GSMTC_ABSENT_GRACE_SEC, 10.0)
+
     def test_layered_kept_without_click_through(self):
         # 배경 -alpha / 글자 색상 키 투명은 클릭 통과가 꺼져 있어도
         # 레이어드 창이어야 하므로 WS_EX_LAYERED가 유지돼야 한다.
@@ -501,6 +542,88 @@ class MediaSessionReaderTest(unittest.TestCase):
             self.assertIsNone(reader.read())
         reader.close()
         reader.close()  # 두 번 닫아도 오류 없음
+
+
+class MediaSessionHardeningTest(unittest.TestCase):
+    """제미나이 검토 반영: UTF-8 고정, 초기화 1회, 타임아웃, 백오프."""
+
+    def test_powershell_script_utf8_and_init_once(self):
+        import media_session
+        script = media_session._PS_LOOP_SCRIPT
+        self.assertIn("[Console]::OutputEncoding", script)
+        self.assertIn("[Console]::InputEncoding", script)
+        self.assertIn("UTF8Encoding", script)
+        # Add-Type/매니저 초기화는 함수 안에 한 번만 있고 폴링마다 반복 안 함
+        self.assertEqual(script.count("Add-Type"), 1)
+        self.assertEqual(script.count("RequestAsync"), 1)
+        self.assertIn("Initialize-Gsmtc | Out-Null", script)
+        # 무기한 대기가 없어야 한다 (세션별 타임아웃)
+        self.assertNotIn("Wait(-1)", script)
+        self.assertIn("Wait($timeoutMs)", script)
+
+    def test_backoff_delay_grows_and_caps(self):
+        import media_session
+        self.assertEqual(media_session.backoff_delay_sec(0), 0.0)
+        self.assertEqual(media_session.backoff_delay_sec(1), 2.0)
+        self.assertEqual(media_session.backoff_delay_sec(2), 4.0)
+        self.assertEqual(media_session.backoff_delay_sec(3), 8.0)
+        self.assertEqual(media_session.backoff_delay_sec(99),
+                         media_session.BACKOFF_MAX_SEC)
+        self.assertGreater(media_session.FIRST_READ_TIMEOUT_SEC,
+                           media_session.DEFAULT_READ_TIMEOUT_SEC)
+
+    def _fake_proc(self, line, delay=0.0):
+        import time as time_mod
+
+        class FakeStdin:
+            def write(self, _s):
+                pass
+
+            def flush(self):
+                pass
+
+        class FakeStdout:
+            def readline(self):
+                if delay:
+                    time_mod.sleep(delay)
+                return line
+
+        class FakeProc:
+            def __init__(self):
+                self.stdin = FakeStdin()
+                self.stdout = FakeStdout()
+                self.terminated = False
+
+            def poll(self):
+                return 0 if self.terminated else None
+
+            def terminate(self):
+                self.terminated = True
+
+        return FakeProc()
+
+    def test_reader_backs_off_after_failure(self):
+        from media_session import MediaSessionReader
+        reader = MediaSessionReader()
+        reader._proc = self._fake_proc("\n")  # 빈 응답 = 조회 실패
+        self.assertIsNone(reader.read_all(timeout_sec=1.0))
+        self.assertEqual(reader._consecutive_failures, 1)
+        # 백오프 중에는 멀쩡한 프로세스가 있어도 새로 조회하지 않는다
+        reader._proc = self._fake_proc("[]\n")
+        self.assertIsNone(reader.read_all(timeout_sec=1.0))
+        # 백오프가 끝나면 다시 조회하고 성공 시 실패 횟수가 초기화된다
+        reader._next_attempt_at = 0.0
+        self.assertEqual(reader.read_all(timeout_sec=1.0), [])
+        self.assertEqual(reader._consecutive_failures, 0)
+
+    def test_reader_first_read_gets_generous_timeout(self):
+        # 새로 띄운 프로세스의 첫 조회는 짧은 timeout을 넘겨도 죽이지 않는다
+        from media_session import MediaSessionReader
+        reader = MediaSessionReader()
+        reader._proc = self._fake_proc("[]\n", delay=0.3)
+        reader._proc_fresh = True
+        self.assertEqual(reader.read_all(timeout_sec=0.05), [])
+        self.assertFalse(reader._proc.terminated)
 
 
 class AutoDetectRegressionTest(unittest.TestCase):
@@ -641,6 +764,47 @@ class AllSessionsTest(unittest.TestCase):
         self.assertFalse(bandi_pc.title_resume_allowed("youtube"))
         self.assertTrue(bandi_pc.title_resume_allowed("spotify"))
         self.assertTrue(bandi_pc.title_resume_allowed("vlc"))
+
+    def test_window_absence_does_not_hide_browser_track(self):
+        # 다른 탭/창을 보면 재생 중이어도 창 제목에서 곡이 사라진다.
+        # 부재만으로 숨기면 안 되고, 곡이 끝난 뒤에야 숨긴다.
+        import bandi_pc
+        end = 180_000
+        # 부재 60초여도 곡 중간이면 유지
+        self.assertFalse(bandi_pc.absence_should_hide(
+            "youtube_music", 60_000, end, absence_sec=60.0))
+        self.assertFalse(bandi_pc.absence_should_hide(
+            "youtube", 60_000, end, absence_sec=60.0))
+        self.assertFalse(bandi_pc.absence_should_hide(
+            "media_session", 60_000, end, absence_sec=60.0))
+        # 곡 종료 + 여유를 지나면 숨김
+        self.assertTrue(bandi_pc.absence_should_hide(
+            "youtube_music", end + bandi_pc.ABSENCE_END_GRACE_MS, end,
+            absence_sec=120.0))
+        # 길이를 모르면 긴 부재 뒤에만 숨김
+        self.assertFalse(bandi_pc.absence_should_hide(
+            "youtube_music", 60_000, 0, absence_sec=60.0))
+        self.assertTrue(bandi_pc.absence_should_hide(
+            "youtube_music", 60_000, 0,
+            absence_sec=bandi_pc.ABSENCE_UNKNOWN_END_CAP_SEC + 1))
+        # 전용 플레이어는 창을 닫으면 재생도 멈추므로 유예 뒤 숨김
+        self.assertFalse(bandi_pc.absence_should_hide(
+            "spotify", 60_000, end, absence_sec=1.0))
+        self.assertTrue(bandi_pc.absence_should_hide(
+            "spotify", 60_000, end,
+            absence_sec=bandi_pc.ABSENCE_PAUSE_SEC + 1))
+
+    def test_browser_idle_title_does_not_hide(self):
+        # 브라우저 홈/대기 제목은 다른 탭 재생과 무관할 수 있다.
+        import bandi_pc
+        self.assertFalse(bandi_pc.idle_detection_should_hide("youtube_music"))
+        self.assertFalse(bandi_pc.idle_detection_should_hide("youtube"))
+        self.assertTrue(bandi_pc.idle_detection_should_hide("spotify"))
+        # 한쪽 신호가 최근 재생을 확인했으면 다른 쪽 부재로 숨기지 않는다
+        self.assertTrue(bandi_pc.playing_signal_fresh(100.0, 103.0))
+        self.assertFalse(bandi_pc.playing_signal_fresh(
+            100.0, 100.0 + bandi_pc.PLAYING_SIGNAL_FRESH_SEC + 1))
+        self.assertFalse(bandi_pc.playing_signal_fresh(0.0, 100.0))
 
     def test_media_diagnosis(self):
         import bandi_pc

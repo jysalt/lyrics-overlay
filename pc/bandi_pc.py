@@ -77,10 +77,23 @@ MEDIA_POLL_SEC = 2.0  # GSMTC 실제 재생 위치 폴링
 # 감지 지연(최대 1.2초)으로 생긴 초기 오차를 그대로 남겨 곡 내내 틀어졌다.
 MEDIA_DRIFT_THRESHOLD_MS = 600
 TICK_INTERVAL_MS = 100  # 줄 전환 표시 지연을 줄인다 (값 바뀔 때만 갱신하므로 가볍다)
-ABSENCE_PAUSE_SEC = 4.0  # 감지 창이 사라진 지 이만큼 지나면 시계 정지+가사 숨김
+ABSENCE_PAUSE_SEC = 4.0  # 전용 플레이어 창이 사라진 지 이만큼 지나면 시계 정지+가사 숨김
+# 브라우저 소스는 다른 탭/창을 보면 재생 중이어도 창 제목에서 곡이 사라진다.
+# 제목 부재만으로 숨기지 않고, 곡이 끝난 뒤(마지막 가사 줄 + 여유)에 숨긴다.
+BROWSER_SOURCES = frozenset({"youtube_music", "youtube"})
+ABSENCE_END_GRACE_MS = 20_000
+ABSENCE_UNKNOWN_END_CAP_SEC = 900.0  # 곡 길이를 모를 때 부재가 이만큼 길면 숨김
+# 한쪽 신호(창 제목/GSMTC)가 최근 재생 중을 확인했으면, 다른 쪽 신호가
+# 사라졌다는 이유만으로 숨기지 않는다.
+PLAYING_SIGNAL_FRESH_SEC = 6.0
 # GSMTC에서 현재 곡 세션이 사라진 뒤 이만큼 지나면 재생이 멈춘 것으로 본다.
-# (곡 전환 순간의 일시적인 빈 목록으로 가사가 깜빡이지 않게 하는 유예)
-GSMTC_ABSENT_GRACE_SEC = 3.0
+# 다른 탭/창을 보면 세션이 목록에서 일시적으로 빠지거나 제목이 비는 일이
+# 있어, 폴링(2초) 1~2회 누락만으로 숨기지 않도록 넉넉히 둔다.
+# (일시정지 자체는 세션이 남아 있어 즉시 반영되므로 이 유예와 무관하다.)
+GSMTC_ABSENT_GRACE_SEC = 10.0
+# 오버레이 topmost 재고정 주기. 다른 앱(특히 테두리 없는 전체화면)을
+# 클릭하면 overrideredirect 창이 topmost 계층에서 밀려 뒤로 가려질 수 있다.
+TOPMOST_REPIN_INTERVAL_SEC = 2.0
 
 # Windows 확장 창 스타일 (자막 오버레이 전용)
 GWL_EXSTYLE = -20
@@ -88,6 +101,7 @@ WS_EX_TOOLWINDOW = 0x00000080   # 작업 표시줄/Alt+Tab/작업 보기에 안 
 WS_EX_APPWINDOW = 0x00040000    # 작업 표시줄에 강제로 뜨게 함 (오버레이에선 제거)
 WS_EX_TRANSPARENT = 0x00000020  # 클릭 통과
 WS_EX_LAYERED = 0x00080000
+WS_EX_NOACTIVATE = 0x08000000   # 클릭해도 포커스를 뺏지 않음 (드래그는 가능)
 
 # 자막 띠는 배경 창 + 글자 창 2개로 나눈다.
 # - 배경 창: 검은 띠만 있고 -alpha(투명도 슬라이더)가 여기에만 적용된다.
@@ -115,8 +129,10 @@ def overlay_exstyle(style: int, click_through: bool) -> int:
 
     배경 창의 -alpha와 글자 창의 색상 키 투명은 둘 다 레이어드 창
     (WS_EX_LAYERED)이어야 동작하므로 클릭 통과 여부와 무관하게 유지한다.
+    WS_EX_NOACTIVATE로 자막을 건드려도 제어 창 포커스(단축키)를 뺏지 않는다.
     """
-    style = (style | WS_EX_TOOLWINDOW | WS_EX_LAYERED) & ~WS_EX_APPWINDOW
+    style = (style | WS_EX_TOOLWINDOW | WS_EX_LAYERED
+             | WS_EX_NOACTIVATE) & ~WS_EX_APPWINDOW
     if click_through:
         style |= WS_EX_TRANSPARENT
     else:
@@ -253,7 +269,41 @@ def title_resume_allowed(source: str) -> bool:
     일반 YouTube도 마찬가지다. Spotify처럼 일시정지 시 제목이 바뀌는
     소스만 제목을 증거로 쓴다.
     """
-    return source not in ("youtube_music", "youtube")
+    return source not in BROWSER_SOURCES
+
+
+def absence_should_hide(source: str, position_ms: int, end_ms: int,
+                        absence_sec: float) -> bool:
+    """감지 창이 사라졌을 때 가사를 숨길지. (순수 함수)
+
+    브라우저(YouTube Music/YouTube)는 다른 탭을 보거나 창을 가리면
+    재생 중이어도 창 제목에서 곡이 사라진다. 부재만으로 숨기면
+    "다른 창을 봤더니 가사가 숨겨지는" 문제가 생기므로, 곡이 끝난
+    시점(길이 또는 마지막 가사 줄 + 여유)을 지나야 숨긴다.
+    전용 플레이어는 창을 닫으면 재생도 멈추므로 부재 유예 뒤 숨긴다.
+    GSMTC로 시작한 곡(media_session)도 브라우저 세션일 수 있어 같은
+    기준을 쓴다. 정지/일시정지 판단은 GSMTC 보고가 담당한다.
+    """
+    if source in BROWSER_SOURCES or source == "media_session":
+        if end_ms > 0:
+            return position_ms >= end_ms + ABSENCE_END_GRACE_MS
+        return absence_sec > ABSENCE_UNKNOWN_END_CAP_SEC
+    return absence_sec > ABSENCE_PAUSE_SEC
+
+
+def idle_detection_should_hide(source: str) -> bool:
+    """일시정지/대기 창 제목만으로 가사를 숨길지. (순수 함수)
+
+    Spotify처럼 일시정지 시 제목이 바뀌는 전용 플레이어는 강한 신호지만,
+    브라우저의 홈/대기 제목은 다른 탭에서 재생 중인 곡과 무관하게
+    나타날 수 있어 숨김 근거로 쓰지 않는다.
+    """
+    return source not in BROWSER_SOURCES
+
+
+def playing_signal_fresh(last_playing_at: float, now: float) -> bool:
+    """재생 중 확인 신호가 아직 신선한지. (순수 함수)"""
+    return last_playing_at > 0 and now - last_playing_at <= PLAYING_SIGNAL_FRESH_SEC
 
 
 def media_diagnosis(sessions) -> str:
@@ -313,7 +363,12 @@ class BandiPC:
         # "재생 멈춤"으로 판단할 수 있고, 본 적 없으면(창 제목 폴백) 판단하지 않는다.
         self._gsmtc_seen_for_track = False
         self._gsmtc_absent_since: float | None = None  # 현재 곡 세션이 사라진 시각
+        # 각 신호가 마지막으로 "재생 중"을 확인한 시각 (monotonic).
+        # 한쪽이 최근 재생을 확인했으면 다른 쪽 부재만으로 숨기지 않는다.
+        self._last_title_playing_at = 0.0
+        self._last_gsmtc_playing_at = 0.0
         self.last_seen_at = 0.0
+        self._last_topmost_at = 0.0  # 오버레이 topmost 재고정 시각 (monotonic)
         self.last_line_index = -2  # 강제 갱신용 센티넬
         self._last_position_text = None  # UI 틱에서 값 바뀔 때만 갱신
         self.result_queue: queue.Queue = queue.Queue()
@@ -730,6 +785,11 @@ class BandiPC:
             get_long.restype = ctypes.c_ssize_t
             set_long.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
             set_long.restype = ctypes.c_ssize_t
+            user32.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                            ctypes.c_int, ctypes.c_int,
+                                            ctypes.c_int, ctypes.c_int,
+                                            ctypes.c_uint]
+            user32.SetWindowPos.restype = ctypes.c_int
             click_through = bool(getattr(self, "click_through_var", None)
                                  and self.click_through_var.get())
             # 배경 창과 글자 창 둘 다 도구 창/클릭 통과 대상이다.
@@ -740,6 +800,42 @@ class BandiPC:
                 # 스타일 변경을 즉시 반영 (이동/크기/순서/포커스는 건드리지 않음)
                 swp = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020  # NOSIZE|NOMOVE|NOZORDER|NOACTIVATE|FRAMECHANGED
                 user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, swp)
+        except Exception:
+            pass
+
+    def _repin_topmost(self) -> None:
+        """오버레이를 topmost 계층 맨 위로 다시 고정한다.
+
+        -topmost 속성은 표시 시점에만 걸려, 다른 앱(테두리 없는 전체화면,
+        Alt+Tab 전환 등)을 클릭하면 자막이 뒤로 가려질 수 있다. 주기적으로
+        SetWindowPos(HWND_TOPMOST, NOACTIVATE)로 순서를 되돌린다.
+        배경 창 먼저, 글자 창 나중에 올려 글자가 배경 위에 오게 한다.
+        """
+        if sys.platform != "win32":
+            try:
+                self.overlay_bg.attributes("-topmost", True)
+                self.overlay.attributes("-topmost", True)
+            except tk.TclError:
+                pass
+            return
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            user32.GetParent.argtypes = [ctypes.c_void_p]
+            user32.GetParent.restype = ctypes.c_void_p
+            user32.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                            ctypes.c_int, ctypes.c_int,
+                                            ctypes.c_int, ctypes.c_int,
+                                            ctypes.c_uint]
+            user32.SetWindowPos.restype = ctypes.c_int
+            hwnd_topmost = ctypes.c_void_p(-1)  # HWND_TOPMOST
+            # SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+            swp = 0x0001 | 0x0002 | 0x0010
+            for window in (self.overlay_bg, self.overlay):
+                if not window.winfo_ismapped():
+                    continue
+                hwnd = user32.GetParent(window.winfo_id()) or window.winfo_id()
+                user32.SetWindowPos(hwnd, hwnd_topmost, 0, 0, 0, 0, swp)
         except Exception:
             pass
 
@@ -901,6 +997,10 @@ class BandiPC:
         self.paused_by_absence = False
         self._manual_paused = False
         self.last_seen_at = time.monotonic()
+        if playing and from_gsmtc:
+            self._last_gsmtc_playing_at = self.last_seen_at
+        elif playing and not manual:
+            self._last_title_playing_at = self.last_seen_at
         self.clock.start(position_ms)
         if not playing:
             self.clock.pause()
@@ -1000,7 +1100,10 @@ class BandiPC:
             # 현재 곡을 GSMTC로 본 적이 있으면 세션이 사라진 것이므로
             # (탭/앱을 닫거나 재생을 멈춤) 유예 뒤 가사를 숨긴다.
             # 본 적 없으면 창 제목 폴백 중이라 판단하지 않는다.
-            if self.track is not None and self._gsmtc_seen_for_track:
+            # 단, 창 제목이 최근 재생 중을 확인했으면 신호가 엇갈리는
+            # 상태이므로 세션 부재만으로 숨기지 않는다.
+            if (self.track is not None and self._gsmtc_seen_for_track
+                    and not playing_signal_fresh(self._last_title_playing_at, now)):
                 if self._gsmtc_absent_since is None:
                     self._gsmtc_absent_since = now
                 elif (now - self._gsmtc_absent_since >= GSMTC_ABSENT_GRACE_SEC
@@ -1029,6 +1132,7 @@ class BandiPC:
         self._gsmtc_seen_for_track = True
         self.last_seen_at = now
         if session.playing:
+            self._last_gsmtc_playing_at = now
             self.paused_by_source = False
             self.paused_by_absence = False
             if not self.clock.playing and not self._manual_paused:
@@ -1072,8 +1176,13 @@ class BandiPC:
     def _poll_detection_once(self) -> None:
         if self.manual_override or not self.auto_detect_var.get():
             return
+        # 재생 중인 현재 곡은 다른 포그라운드 창이 가로채지 않게 넘긴다.
+        current = (self.track if (self.track is not None
+                                  and self.clock.playing
+                                  and self.song_detected) else None)
         detection, diagnosis = detect_mod.detect_with_diagnosis(
-            include_youtube=bool(self.detect_youtube_var.get()))
+            include_youtube=bool(self.detect_youtube_var.get()),
+            current=current)
         self._window_diagnosis = diagnosis
         self._refresh_diagnosis()
         now = time.monotonic()
@@ -1083,6 +1192,7 @@ class BandiPC:
                 self._start_track(detection.track)
             else:
                 self.last_seen_at = now
+                self._last_title_playing_at = now
                 if self.paused_by_source or self.paused_by_absence:
                     # 멈춘 뒤 재개 판단: YouTube Music 제목은 멈춰도 그대로라
                     # 제목만으로는 재개하지 않는다 (노래를 멈춰도 가사가
@@ -1103,22 +1213,41 @@ class BandiPC:
 
         if detection is not None and not detection.playing:
             # Spotify 일시정지 등: 같은 소스의 곡이면 시계를 멈추고 가사를 숨긴다.
-            # (GSMTC로 시작한 곡은 GSMTC 보고가 우선이라 여기서 건드리지 않는다.)
+            # 브라우저 홈/대기 제목은 다른 탭 재생과 무관할 수 있어 근거로
+            # 쓰지 않고, GSMTC가 최근 재생을 확인했으면 역시 숨기지 않는다.
             if (self.track is not None and detection.source == self.track.source
+                    and idle_detection_should_hide(detection.source)
+                    and not playing_signal_fresh(self._last_gsmtc_playing_at, now)
                     and (self.clock.playing or self.song_detected)):
                 self._pause_and_hide("일시정지 감지 — 가사를 숨겼어요.")
             return
 
-        # 아무 창도 감지되지 않음: 음악 창을 닫은 경우 등으로 보고
-        # 짧은 유예 뒤 시계를 멈추고 가사를 숨긴다 (다시 나타나면 재개).
-        # GSMTC로 재생이 확인되는 동안은 last_seen_at이 갱신돼 여기 걸리지 않는다.
-        if (self.track is not None and self.clock.playing
-                and now - self.last_seen_at > ABSENCE_PAUSE_SEC):
-            self.clock.pause()
-            self.paused_by_absence = True
-            self.song_detected = False
-            self._refresh_overlay_visibility()
-            self._set_status("재생 창이 사라져 가사를 숨겼어요. Space로 수동 재개할 수 있어요.")
+        # 아무 창도 감지되지 않음. 브라우저는 다른 탭/창을 보면 재생
+        # 중이어도 제목이 사라지므로 부재만으로 숨기지 않는다. 곡이
+        # 끝난 뒤에야 숨기고, 그 전까지는 시계와 가사를 유지한다.
+        # (일시정지/정지는 GSMTC 보고가 판단한다.)
+        # 전용 플레이어는 창을 닫으면 재생도 멈추므로 유예 뒤 숨긴다.
+        if self.track is not None and self.clock.playing:
+            if playing_signal_fresh(self._last_gsmtc_playing_at, now):
+                self.last_seen_at = now  # GSMTC 재생 확인 중이면 부재가 아니다
+                return
+            end_ms = self.track.duration_sec * 1000
+            if end_ms <= 0 and self.lines:
+                end_ms = self.lines[-1].time_ms
+            absence_sec = now - self.last_seen_at
+            if absence_should_hide(self.track.source,
+                                   self.clock.raw_position_ms(),
+                                   end_ms, absence_sec):
+                self.clock.pause()
+                self.paused_by_absence = True
+                self.song_detected = False
+                self._refresh_overlay_visibility()
+                if (self.track.source in BROWSER_SOURCES
+                        or self.track.source == "media_session"):
+                    self._set_status("재생이 끝나 가사를 숨겼어요.")
+                else:
+                    self._set_status(
+                        "재생 창이 사라져 가사를 숨겼어요. Space로 수동 재개할 수 있어요.")
 
     # ------------------------------------------------------------------ 조작
     def _toggle_pause(self) -> None:
@@ -1206,6 +1335,15 @@ class BandiPC:
             if index != self.last_line_index:
                 self.last_line_index = index
                 self._render_line(index)
+            # 자막이 보이는 동안 topmost를 주기적으로 재고정한다.
+            # (다른 창을 클릭하면 자막이 뒤로 가려지는 문제 방지, 드래그 중 제외)
+            now = time.monotonic()
+            if (self.song_detected and self.overlay_visible_var.get()
+                    and not getattr(self, "_dragging", False)
+                    and now - self._last_topmost_at
+                    >= TOPMOST_REPIN_INTERVAL_SEC):
+                self._last_topmost_at = now
+                self._repin_topmost()
         except Exception:
             pass  # 한 번의 오류로 표시 갱신 체인이 끊기면 안 된다
         finally:

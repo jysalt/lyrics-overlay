@@ -25,28 +25,54 @@ import threading
 import time
 from dataclasses import dataclass
 
+# 인코딩을 양쪽 모두 UTF-8로 고정한다. 한국어 Windows 기본값(CP949)으로
+# 통신하면 일본어·악센트·이모지가 섞인 곡에서 디코딩이 깨져 조회가
+# 침묵 실패하고, 프로세스를 죽였다 다시 띄우는 루프에 빠질 수 있다.
+# Add-Type/리플렉션/세션 매니저는 프로세스당 1회만 초기화한다.
+# (폴링마다 반복하면 상주화한 의미가 없고 콜드 스타트 비용이 매번 든다.)
 _PS_FUNCTION = r"""
-function Get-SessionsJson {
 $ErrorActionPreference = 'Stop'
 try {
-  Add-Type -AssemblyName System.Runtime.WindowsRuntime
-  $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() |
-    Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and
-      $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
-  function Await($task, $type) {
-    $m = $asTaskGeneric.MakeGenericMethod($type)
-    $net = $m.Invoke($null, @($task))
-    $net.Wait(-1) | Out-Null
-    $net.Result
+  $utf8 = New-Object System.Text.UTF8Encoding $false
+  [Console]::InputEncoding = $utf8
+  [Console]::OutputEncoding = $utf8
+  $OutputEncoding = $utf8
+} catch {}
+$script:AsTaskGeneric = $null
+$script:SessionManager = $null
+function Await-Task($task, $type, $timeoutMs) {
+  $m = $script:AsTaskGeneric.MakeGenericMethod($type)
+  $net = $m.Invoke($null, @($task))
+  # 무기한 대기면 세션 하나가 멈출 때 전체 조회가 죽는다.
+  if (-not $net.Wait($timeoutMs)) { throw "GSMTC await timeout" }
+  $net.Result
+}
+function Initialize-Gsmtc {
+  if ($null -ne $script:SessionManager) { return $true }
+  try {
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+    $script:AsTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() |
+      Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and
+        $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+    [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,Windows.Media.Control,ContentType=WindowsRuntime] | Out-Null
+    $script:SessionManager = Await-Task ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]) 5000
+    return ($null -ne $script:SessionManager)
+  } catch {
+    $script:AsTaskGeneric = $null
+    $script:SessionManager = $null
+    return $false
   }
-  [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,Windows.Media.Control,ContentType=WindowsRuntime] | Out-Null
-  $manager = Await ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
+}
+function Get-SessionsJson {
+try {
+  if (-not (Initialize-Gsmtc)) { return '' }
   $items = @()
   # 현재 세션 하나가 아니라 전체 세션을 읽는다. 배경 탭/창에서 재생 중인
   # 세션도 여기에 포함되므로 포커스 없이 감지할 수 있다.
-  foreach ($session in $manager.GetSessions()) {
+  foreach ($session in $script:SessionManager.GetSessions()) {
     try {
-      $props = Await ($session.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])
+      # 세션별 타임아웃: 하나가 멈춰도 그 세션만 건너뛴다.
+      $props = Await-Task ($session.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties]) 1500
       if ([string]::IsNullOrWhiteSpace([string]$props.Title)) { continue }
       $timeline = $session.GetTimelineProperties()
       $playback = $session.GetPlaybackInfo()
@@ -78,8 +104,9 @@ try {
 }
 """
 _PS_SCRIPT = _PS_FUNCTION + "\nGet-SessionsJson\n"
-# 상주 모드: stdin 한 줄마다 JSON 한 줄 응답
+# 상주 모드: 초기화는 시작할 때 1회, 이후 stdin 한 줄마다 JSON 한 줄 응답
 _PS_LOOP_SCRIPT = _PS_FUNCTION + r"""
+Initialize-Gsmtc | Out-Null
 while ($null -ne ($line = [Console]::In.ReadLine())) {
   [Console]::Out.WriteLine((Get-SessionsJson))
   [Console]::Out.Flush()
@@ -176,15 +203,33 @@ def parse_session_json(text: str) -> MediaSession | None:
     return sessions[0]
 
 
+# 첫 조회는 PowerShell/.NET/WinRT 콜드 스타트(백신 검사 포함)가 겹쳐
+# 오래 걸릴 수 있다. 짧은 타임아웃으로 죽이면 다시 띄우는 악순환이 된다.
+FIRST_READ_TIMEOUT_SEC = 15.0
+DEFAULT_READ_TIMEOUT_SEC = 5.0
+# 조회가 계속 실패하면 프로세스를 매 폴링마다 새로 띄우지 않고 쉰다.
+BACKOFF_BASE_SEC = 2.0
+BACKOFF_MAX_SEC = 30.0
+
+
+def backoff_delay_sec(consecutive_failures: int) -> float:
+    """연속 실패 횟수에 따른 재시도 대기 시간. (순수 함수)"""
+    if consecutive_failures <= 0:
+        return 0.0
+    return min(BACKOFF_MAX_SEC,
+               BACKOFF_BASE_SEC * (2 ** (consecutive_failures - 1)))
+
+
 def read_media_session(timeout_sec: float = 8.0) -> MediaSession | None:
     """현재 미디어 세션 1개. Windows 아니거나 실패하면 None."""
     if sys.platform != "win32":
         return None
     try:
         proc = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive",
+            ["powershell.exe", "-NoProfile", "-NonInteractive",
              "-ExecutionPolicy", "Bypass", "-Command", _PS_SCRIPT],
-            capture_output=True, text=True, timeout=timeout_sec,
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=timeout_sec,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -206,36 +251,62 @@ class MediaSessionReader:
     def __init__(self) -> None:
         self._proc: subprocess.Popen | None = None
         self._lock = threading.Lock()
+        self._proc_fresh = False  # 새로 띄운 프로세스의 첫 조회인지
+        self._consecutive_failures = 0
+        self._next_attempt_at = 0.0  # monotonic 기준, 백오프 종료 시각
+
+    def _register_failure(self) -> None:
+        self._consecutive_failures += 1
+        self._next_attempt_at = (time.monotonic()
+                                 + backoff_delay_sec(self._consecutive_failures))
+
+    def _register_success(self) -> None:
+        self._consecutive_failures = 0
+        self._next_attempt_at = 0.0
 
     def _ensure_proc(self) -> subprocess.Popen | None:
         if self._proc is not None and self._proc.poll() is None:
             return self._proc
         self._proc = None
+        self._proc_fresh = False
         if sys.platform != "win32":
             return None
         try:
             self._proc = subprocess.Popen(
-                ["powershell", "-NoProfile", "-NonInteractive",
+                ["powershell.exe", "-NoProfile", "-NonInteractive",
                  "-ExecutionPolicy", "Bypass", "-Command", _PS_LOOP_SCRIPT],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL, text=True, bufsize=1,
+                stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+                errors="replace", bufsize=1,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
+            self._proc_fresh = True
         except OSError:
             self._proc = None
         return self._proc
 
-    def read_all(self, timeout_sec: float = 5.0) -> list[MediaSession] | None:
+    def read_all(self, timeout_sec: float = DEFAULT_READ_TIMEOUT_SEC
+                 ) -> list[MediaSession] | None:
         """전체 미디어 세션 목록. 조회 실패면 None, 재생 없음이면 []."""
         with self._lock:
+            # 백오프 중이면 프로세스를 새로 띄우지 않고 바로 실패로 돌려준다.
+            # (창 제목 감지 폴백은 그동안 계속 동작한다.)
+            if time.monotonic() < self._next_attempt_at:
+                return None
             proc = self._ensure_proc()
             if proc is None or proc.stdin is None or proc.stdout is None:
+                if sys.platform == "win32":
+                    self._register_failure()
                 return None
+            # 새로 띄운 프로세스의 첫 조회는 콜드 스타트를 감안해 넉넉히.
+            if self._proc_fresh:
+                timeout_sec = max(timeout_sec, FIRST_READ_TIMEOUT_SEC)
             try:
                 proc.stdin.write("\n")
                 proc.stdin.flush()
             except (OSError, ValueError):
                 self.close()
+                self._register_failure()
                 return None
             # readline()에는 타임아웃이 없어, PowerShell이 WinRT 호출에서
             # 멈추면 폴링 스레드가 영영 막혀 GSMTC 감지가 죽는다.
@@ -254,14 +325,25 @@ class MediaSessionReader:
             reader.join(timeout_sec)
             if reader.is_alive():
                 self.close()  # 죽이면 막힌 readline도 풀린다
+                self._register_failure()
                 return None
+            self._proc_fresh = False
             line = result[0] if result else ""
             if not line:
                 self.close()
+                self._register_failure()
                 return None
-            return parse_sessions_json(line)
+            sessions = parse_sessions_json(line)
+            if sessions is None:
+                # 빈 응답('' 한 줄) = PowerShell 쪽 조회 실패. 프로세스는
+                # 살아 있을 수 있지만, 계속 실패하면 백오프로 쉰다.
+                self._register_failure()
+            else:
+                self._register_success()
+            return sessions
 
-    def read(self, timeout_sec: float = 5.0) -> MediaSession | None:
+    def read(self, timeout_sec: float = DEFAULT_READ_TIMEOUT_SEC
+             ) -> MediaSession | None:
         """단일 세션 (호환용). 재생 중인 세션을 우선한다."""
         sessions = self.read_all(timeout_sec=timeout_sec)
         if not sessions:
@@ -273,6 +355,7 @@ class MediaSessionReader:
 
     def close(self) -> None:
         proc, self._proc = self._proc, None
+        self._proc_fresh = False
         if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
