@@ -226,19 +226,30 @@ def close_action(close_to_tray: bool, tray_available: bool) -> str:
     return "tray" if close_to_tray and tray_available else "quit"
 
 
+# 트레이 콜백 lparam(마우스 메시지) → 실행할 명령. (순수 함수)
+TRAY_MESSAGE_COMMANDS = {
+    0x0203: "open",   # WM_LBUTTONDBLCLK
+    0x0205: "menu",   # WM_RBUTTONUP
+}
+
+
+def tray_message_command(lparam: int) -> str | None:
+    return TRAY_MESSAGE_COMMANDS.get(int(lparam))
+
+
 class TrayIcon:
     """시스템 트레이 아이콘 (ctypes Shell_NotifyIcon, 외부 패키지 없음).
 
     숨은 Tk 창의 WNDPROC를 서브클래싱해 콜백(더블클릭/우클릭)을 받는다.
-    콜백은 Tk 메시지 루프와 같은 스레드에서 오므로, 실제 동작은
-    root.after(0, ...)로 미뤄 Tk 재진입을 피한다.
+    WNDPROC 안에서는 Tk도, 메뉴(TrackPopupMenu 모달 루프)도 건드리지 않고
+    순수 Python 큐에 명령만 넣는다. 실제 실행은 메인 루프의 poll()이 한다.
+    (WNDPROC 안에서 root.after/TrackPopupMenu를 부르면 Tk 재진입으로
+    다시 열 때 앱이 튕길 수 있다.)
     - 더블클릭: on_open
     - 우클릭 메뉴: 열기(on_open) / 종료(on_quit)
     """
 
     _WM_TRAYICON = 0x0400 + 1  # WM_APP + 1
-    _WM_LBUTTONDBLCLK = 0x0203
-    _WM_RBUTTONUP = 0x0205
     _MENU_OPEN = 1
     _MENU_QUIT = 2
 
@@ -251,6 +262,8 @@ class TrayIcon:
         self.on_open = on_open
         self.on_quit = on_quit
         self._removed = False
+        self._commands: queue.Queue = queue.Queue()
+        self._own_icon = False
 
         user32 = ctypes.windll.user32
         shell32 = ctypes.windll.shell32
@@ -277,6 +290,7 @@ class TrayIcon:
             ]
 
         self._nid_type = NOTIFYICONDATAW
+        self._declare_signatures()
 
         # 콜백을 받을 숨은 창. 제어 창을 서브클래싱하면 Tk 동작과 얽히므로 분리.
         self._window = tk.Toplevel(root)
@@ -296,31 +310,65 @@ class TrayIcon:
         get_long.restype = ctypes.c_ssize_t
         set_long.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
         set_long.restype = ctypes.c_ssize_t
-        user32.CallWindowProcW.argtypes = [
-            ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT,
-            wintypes.WPARAM, wintypes.LPARAM]
-        user32.CallWindowProcW.restype = ctypes.c_ssize_t
         self._orig_wndproc = get_long(hwnd, -4)  # GWLP_WNDPROC
+        if not self._orig_wndproc:
+            # 원래 WNDPROC를 못 읽으면 체이닝이 불가능해 서브클래싱하면 안 된다.
+            self._window.destroy()
+            raise OSError("트레이 콜백 창을 준비할 수 없어요.")
         set_long(hwnd, -4, ctypes.cast(self._wndproc, ctypes.c_void_p).value)
 
         # 탐색기 재시작 시 트레이 아이콘이 사라지므로 다시 등록한다.
         self._taskbar_created_msg = user32.RegisterWindowMessageW("TaskbarCreated")
 
-        self._hicon = self._load_icon(icon_path)
-        self._add_icon()
+        try:
+            self._hicon = self._load_icon(icon_path)
+            if not self._add_icon():
+                raise OSError("트레이 아이콘을 등록할 수 없어요.")
+        except Exception:
+            # 서브클래싱을 원복하지 않고 빠져나가면 죽은 콜백이 남는다.
+            self.remove()
+            raise
+
+    def _declare_signatures(self) -> None:
+        """64비트 핸들이 32비트로 잘리지 않게 모든 Win32 API 타입을 명시한다."""
+        ctypes = self._ctypes
+        from ctypes import wintypes
+        user32, shell32 = self._user32, self._shell32
+        void_p, uint, int_ = ctypes.c_void_p, ctypes.c_uint, ctypes.c_int
+        signatures = [
+            (user32.GetParent, [void_p], void_p),
+            (user32.CallWindowProcW,
+             [ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT,
+              wintypes.WPARAM, wintypes.LPARAM], ctypes.c_ssize_t),
+            (user32.RegisterWindowMessageW, [ctypes.c_wchar_p], uint),
+            (user32.LoadImageW,
+             [void_p, ctypes.c_wchar_p, uint, int_, int_, uint], void_p),
+            (user32.LoadIconW, [void_p, void_p], void_p),
+            (user32.DestroyIcon, [void_p], wintypes.BOOL),
+            (user32.CreatePopupMenu, [], void_p),
+            (user32.AppendMenuW,
+             [void_p, uint, ctypes.c_size_t, ctypes.c_wchar_p], wintypes.BOOL),
+            (user32.GetCursorPos, [ctypes.POINTER(wintypes.POINT)], wintypes.BOOL),
+            (user32.SetForegroundWindow, [void_p], wintypes.BOOL),
+            (user32.TrackPopupMenu,
+             [void_p, uint, int_, int_, int_, void_p, void_p], int_),
+            (user32.PostMessageW,
+             [void_p, uint, ctypes.c_size_t, ctypes.c_ssize_t], wintypes.BOOL),
+            (user32.DestroyMenu, [void_p], wintypes.BOOL),
+            (shell32.Shell_NotifyIconW,
+             [uint, ctypes.POINTER(self._nid_type)], wintypes.BOOL),
+        ]
+        for func, argtypes, restype in signatures:
+            func.argtypes = argtypes
+            func.restype = restype
 
     def _load_icon(self, icon_path: Path):
         ctypes = self._ctypes
         user32 = self._user32
-        user32.LoadImageW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p,
-                                      ctypes.c_uint, ctypes.c_int,
-                                      ctypes.c_int, ctypes.c_uint]
-        user32.LoadImageW.restype = ctypes.c_void_p
         # IMAGE_ICON=1, LR_LOADFROMFILE=0x10, LR_DEFAULTSIZE=0x40
         hicon = user32.LoadImageW(None, str(icon_path), 1, 0, 0, 0x10 | 0x40)
-        if not hicon:  # 아이콘 파일이 없으면 기본 아이콘으로 폴백
-            user32.LoadIconW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-            user32.LoadIconW.restype = ctypes.c_void_p
+        self._own_icon = bool(hicon)  # 파일에서 읽은 아이콘만 DestroyIcon 대상
+        if not hicon:  # 아이콘 파일이 없으면 기본(공유) 아이콘으로 폴백
             hicon = user32.LoadIconW(None, ctypes.c_void_p(32512))  # IDI_APPLICATION
         return hicon
 
@@ -341,26 +389,44 @@ class TrayIcon:
             0, self._ctypes.byref(self._notify_data())))
 
     def _on_message(self, hwnd, msg, wparam, lparam):
+        # WNDPROC 안에서는 큐에 넣기만 한다. Tk/메뉴를 여기서 건드리면
+        # Tk 메시지 처리와 재진입해 다시 열 때 튕길 수 있다.
         try:
             if msg == self._WM_TRAYICON:
-                if lparam == self._WM_LBUTTONDBLCLK:
-                    self.root.after(0, self.on_open)
-                elif lparam == self._WM_RBUTTONUP:
-                    self._show_menu()
+                command = tray_message_command(lparam)
+                if command:
+                    self._commands.put_nowait(command)
                 return 0
             if msg == self._taskbar_created_msg and not self._removed:
-                self._add_icon()
+                self._commands.put_nowait("readd")
                 return 0
         except Exception:
             pass
         return self._user32.CallWindowProcW(
             self._orig_wndproc, hwnd, msg, wparam, lparam)
 
+    def poll(self) -> None:
+        """메인 루프(_tick)에서 큐에 쌓인 트레이 명령을 실행한다."""
+        while True:
+            try:
+                command = self._commands.get_nowait()
+            except queue.Empty:
+                return
+            if self._removed:
+                continue
+            if command == "open":
+                self.on_open()
+            elif command == "menu":
+                self._show_menu()
+            elif command == "readd":
+                self._add_icon()
+
     def _show_menu(self) -> None:
         user32 = self._user32
         menu = user32.CreatePopupMenu()
         if not menu:
             return
+        chosen = 0
         try:
             # MF_STRING = 0
             user32.AppendMenuW(menu, 0, self._MENU_OPEN, "열기")
@@ -375,10 +441,11 @@ class TrayIcon:
             user32.PostMessageW(self._hwnd, 0, 0, 0)  # WM_NULL (메뉴 닫힘 정리)
         finally:
             user32.DestroyMenu(menu)
+        # poll()은 이미 메인 루프 안이라 바로 실행해도 된다.
         if chosen == self._MENU_OPEN:
-            self.root.after(0, self.on_open)
+            self.on_open()
         elif chosen == self._MENU_QUIT:
-            self.root.after(0, self.on_quit)
+            self.on_quit()
 
     def remove(self) -> None:
         if self._removed:
@@ -390,13 +457,23 @@ class TrayIcon:
                 2, self._ctypes.byref(self._notify_data()))
         except Exception:
             pass
+        restored = False
         try:
-            self._set_long(self._hwnd, -4, self._orig_wndproc)
-            if self._hicon:
-                self._user32.DestroyIcon(self._hicon)
-            self._window.destroy()
+            restored = bool(self._set_long(self._hwnd, -4, self._orig_wndproc))
         except Exception:
             pass
+        try:
+            if self._own_icon and getattr(self, "_hicon", None):
+                self._user32.DestroyIcon(self._hicon)
+        except Exception:
+            pass
+        if restored:
+            # 원복에 실패하면 콜백 참조가 살아 있어야 하므로 창을 남긴다.
+            # (죽은 콜백으로 메시지가 가면 즉시 크래시)
+            try:
+                self._window.destroy()
+            except Exception:
+                pass
 
 
 def clamp_alpha(value) -> float:
@@ -420,10 +497,37 @@ def effective_bg_alpha(value) -> float:
 
 
 def clamp_overlay_position(x: int, bottom: int, width: int, height: int,
-                           screen_w: int, screen_h: int) -> tuple[int, int]:
-    """자막 띠 위치를 화면 안으로 제한한다. (x, 아래쪽 y)"""
-    return (max(0, min(int(x), max(0, screen_w - width))),
-            max(height, min(int(bottom), screen_h)))
+                           screen_w: int, screen_h: int,
+                           origin_x: int = 0, origin_y: int = 0) -> tuple[int, int]:
+    """자막 띠 위치를 화면 범위 안으로 제한한다. (x, 아래쪽 y)
+
+    origin은 가상 화면(모든 모니터를 합친 영역)의 왼쪽 위 좌표다.
+    보조 모니터가 주 모니터 왼쪽/위에 있으면 음수가 될 수 있어,
+    주 모니터 기준(0,0)으로 제한하면 옆 모니터로 드래그해 넘길 수 없다.
+    """
+    return (max(origin_x, min(int(x), origin_x + max(0, screen_w - width))),
+            max(origin_y + height, min(int(bottom), origin_y + screen_h)))
+
+
+def virtual_screen_bounds(fallback_w: int, fallback_h: int) -> tuple[int, int, int, int]:
+    """가상 화면 (origin_x, origin_y, 너비, 높이). 실패하면 주 모니터 기준."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+            user32.GetSystemMetrics.restype = ctypes.c_int
+            # SM_XVIRTUALSCREEN=76, SM_YVIRTUALSCREEN=77,
+            # SM_CXVIRTUALSCREEN=78, SM_CYVIRTUALSCREEN=79
+            origin_x = user32.GetSystemMetrics(76)
+            origin_y = user32.GetSystemMetrics(77)
+            width = user32.GetSystemMetrics(78)
+            height = user32.GetSystemMetrics(79)
+            if width > 0 and height > 0:
+                return origin_x, origin_y, width, height
+        except Exception:
+            pass
+    return 0, 0, fallback_w, fallback_h
 
 
 def load_config(path: Path) -> dict:
@@ -1005,9 +1109,15 @@ class BandiPC:
             root.lift()
             root.attributes("-topmost", True)
             root.focus_force()
-            root.after(150, lambda: root.attributes("-topmost", False))
+            root.after(150, self._release_topmost)
         except tk.TclError:
             pass
+
+    def _release_topmost(self) -> None:
+        try:
+            self.root.attributes("-topmost", False)
+        except tk.TclError:
+            pass  # 150ms 안에 종료된 경우
 
     def _overlay_height(self) -> int:
         """라벨 텍스트/폰트 기준 오버레이 높이 (줄바꿈 행 수 추정 포함)."""
@@ -1043,13 +1153,16 @@ class BandiPC:
     def _place_overlay(self) -> None:
         height = self._overlay_height()
         self.overlay_frame.configure(height=height)
-        screen_w = self.overlay.winfo_screenwidth()
-        screen_h = self.overlay.winfo_screenheight()
+        # winfo_screenwidth/height는 주 모니터만이라, 듀얼 모니터에서는
+        # 전체 가상 화면 범위로 제한해야 옆 모니터로 넘길 수 있다.
+        origin_x, origin_y, screen_w, screen_h = virtual_screen_bounds(
+            self.overlay.winfo_screenwidth(), self.overlay.winfo_screenheight())
         x, bottom = clamp_overlay_position(
             self.overlay_x, self.overlay_bottom, self.overlay_width,
-            height, screen_w, screen_h)
+            height, screen_w, screen_h, origin_x, origin_y)
         self.overlay_x, self.overlay_bottom = x, bottom
-        geometry = f"{self.overlay_width}x{height}+{x}+{bottom - height}"
+        # 음수 좌표(주 모니터 왼쪽/위 보조 모니터)도 "+-1920" 형태로 넘긴다.
+        geometry = f"{self.overlay_width}x{height}{x:+d}{bottom - height:+d}"
         self.overlay_bg.geometry(geometry)  # 배경/글자 창 위치·크기 동기화
         self.overlay.geometry(geometry)
         # 드래그 중에는 매 움직임마다 글자 창을 다시 올리지 않는다.
@@ -1723,6 +1836,8 @@ class BandiPC:
     # ------------------------------------------------------------------ 표시 갱신
     def _tick(self) -> None:
         try:
+            if self.tray is not None:
+                self.tray.poll()  # 트레이 명령은 메인 루프에서만 실행
             self._drain_media_session()
             self._drain_results()
             position = self.clock.position_ms()

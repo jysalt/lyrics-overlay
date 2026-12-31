@@ -1335,6 +1335,39 @@ class AutostartTrayIconTest(unittest.TestCase):
         self.assertIn("--icon pc/bandi.ico", text)
         self.assertIn('--add-data "pc/bandi.ico;."', text)
 
+    def test_tray_message_command(self):
+        import bandi_pc
+        self.assertEqual(bandi_pc.tray_message_command(0x0203), "open")
+        self.assertEqual(bandi_pc.tray_message_command(0x0205), "menu")
+        self.assertIsNone(bandi_pc.tray_message_command(0x0201))
+
+    def test_clamp_overlay_position_virtual_screen(self):
+        import bandi_pc
+        # 주 모니터(1920x1080) 오른쪽에 보조 모니터가 있는 듀얼 구성:
+        # 가상 화면 너비 3840이면 옆 모니터 위치가 그대로 유지돼야 한다.
+        self.assertEqual(
+            bandi_pc.clamp_overlay_position(
+                2500, 1000, 1000, 80, 3840, 1080, 0, 0),
+            (2500, 1000))
+        # 보조 모니터가 왼쪽이면 origin이 음수다.
+        self.assertEqual(
+            bandi_pc.clamp_overlay_position(
+                -1500, 1000, 1000, 80, 3840, 1080, -1920, 0),
+            (-1500, 1000))
+        # 가상 화면 밖으로 나가면 경계에서 멈춘다.
+        self.assertEqual(
+            bandi_pc.clamp_overlay_position(
+                9999, 9999, 1000, 80, 3840, 1080, -1920, 0),
+            (920, 1080))
+        self.assertEqual(
+            bandi_pc.clamp_overlay_position(
+                -9999, -9999, 1000, 80, 3840, 1080, -1920, 0),
+            (-1920, 80))
+        # origin 기본값(단일 모니터)은 기존 동작과 같다.
+        self.assertEqual(
+            bandi_pc.clamp_overlay_position(-10, 9999, 1000, 80, 1920, 1080),
+            (0, 1080))
+
     def test_ai_studio_api_key_url(self):
         import bandi_pc
         self.assertEqual(bandi_pc.AI_STUDIO_API_KEY_URL,
