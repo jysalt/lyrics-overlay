@@ -211,7 +211,8 @@ class ClockTest(unittest.TestCase):
 class LrclibTest(unittest.TestCase):
     def test_get_hit(self):
         fake = fake_urlopen_factory([
-            ("/api/get", {"syncedLyrics": "[00:01]hello"}),
+            ("/api/get", {"trackName": "Song", "artistName": "Artist",
+                          "syncedLyrics": "[00:01]hello"}),
         ])
         with mock.patch.object(core.urllib.request, "urlopen", fake):
             self.assertEqual(core.fetch_synced_lrc("Song", "Artist", 200), "[00:01]hello")
@@ -222,14 +223,74 @@ class LrclibTest(unittest.TestCase):
         fake = fake_urlopen_factory([
             ("/api/get", "<html>not json</html>"),
             ("/api/search", [
-                {"syncedLyrics": "[00:01]far", "duration": 300},
-                {"syncedLyrics": "[00:01]near", "duration": 201},
-                {"syncedLyrics": None, "duration": 200},
+                {"trackName": "Song", "artistName": "Artist",
+                 "syncedLyrics": "[00:01]far", "duration": 300},
+                {"trackName": "Song", "artistName": "Artist",
+                 "syncedLyrics": "[00:01]near", "duration": 201},
+                {"trackName": "Song", "artistName": "Artist",
+                 "syncedLyrics": None, "duration": 200},
             ]),
         ])
         with mock.patch.object(core.urllib.request, "urlopen", fake):
             self.assertEqual(core.fetch_synced_lrc("Song", "Artist", 200), "[00:01]near")
-        self.assertEqual(len(fake.calls), 2)
+        # get 1회 + 뒤집힌 아티스트/곡 get 1회 + search 1회
+        self.assertEqual(len(fake.calls), 3)
+
+    def test_search_rejects_unrelated_and_picks_exact_title(self):
+        # 실제 사례: 'YELLOW GHOST' 검색 첫 결과는 'Ghost' - Yellow Ostrich라
+        # 길이/순서만으로 고르면 전혀 다른 가사가 나왔다.
+        fake = fake_urlopen_factory([
+            ("/api/search", [
+                {"trackName": "Ghost", "artistName": "Yellow Ostrich",
+                 "syncedLyrics": "[00:01]wrong", "duration": 173},
+                {"trackName": "Yellow Square",
+                 "artistName": "Chris Forsyth & The Solar Motel Band",
+                 "syncedLyrics": "[00:01]also wrong", "duration": 173},
+                {"trackName": "YELLOW GHOST", "artistName": "米津玄師",
+                 "syncedLyrics": "[00:01]right", "duration": 173},
+            ]),
+        ])
+        with mock.patch.object(core.urllib.request, "urlopen", fake):
+            self.assertEqual(core.fetch_synced_lrc("YELLOW GHOST", "", 173),
+                             "[00:01]right")
+
+    def test_search_no_matching_candidate_returns_none(self):
+        fake = fake_urlopen_factory([
+            ("/api/search", [
+                {"trackName": "Ghost", "artistName": "Yellow Ostrich",
+                 "syncedLyrics": "[00:01]wrong", "duration": 220},
+            ]),
+        ])
+        with mock.patch.object(core.urllib.request, "urlopen", fake):
+            self.assertIsNone(core.fetch_synced_lrc("YELLOW GHOST", "", 0))
+
+    def test_flipped_artist_title_still_matches(self):
+        # 'ピースサイン - Peace Sign' 제목이 아티스트/곡으로 뒤집혀 파싱된 경우
+        fake = fake_urlopen_factory([
+            ("/api/get", "<html>not found</html>"),
+            ("/api/search", [
+                {"trackName": "ピースサイン - Peace Sign",
+                 "artistName": "Kenshi Yonezu",
+                 "syncedLyrics": "[00:01]right", "duration": 240},
+            ]),
+        ])
+        with mock.patch.object(core.urllib.request, "urlopen", fake):
+            self.assertEqual(
+                core.fetch_synced_lrc("Peace Sign", "ピースサイン", 240),
+                "[00:01]right")
+
+    def test_get_mismatch_falls_through_to_search(self):
+        fake = fake_urlopen_factory([
+            ("/api/get", {"trackName": "Other Song", "artistName": "Someone",
+                          "syncedLyrics": "[00:01]wrong"}),
+            ("/api/search", [
+                {"trackName": "Song", "artistName": "Artist",
+                 "syncedLyrics": "[00:01]right", "duration": 200},
+            ]),
+        ])
+        with mock.patch.object(core.urllib.request, "urlopen", fake):
+            self.assertEqual(core.fetch_synced_lrc("Song", "Artist", 200),
+                             "[00:01]right")
 
 
 class GeminiTest(unittest.TestCase):
@@ -267,7 +328,8 @@ class GeminiTest(unittest.TestCase):
 class LoadLyricsTest(unittest.TestCase):
     def test_no_key_original_only_and_cache(self):
         fake = fake_urlopen_factory([
-            ("/api/get", {"syncedLyrics": "[00:01]hello\n[00:03]world"}),
+            ("/api/get", {"trackName": "Song", "artistName": "Artist",
+                          "syncedLyrics": "[00:01]hello\n[00:03]world"}),
         ])
         with tempfile.TemporaryDirectory() as tmp:
             cache = core.LyricsCache(Path(tmp))
@@ -288,7 +350,8 @@ class LoadLyricsTest(unittest.TestCase):
             {"text": json.dumps([{"id": 0, "ko": "안녕", "pron": ""}])}
         ]}}]}
         fake = fake_urlopen_factory([
-            ("/api/get", {"syncedLyrics": "[00:01]hello"}),
+            ("/api/get", {"trackName": "Song", "artistName": "Artist",
+                          "syncedLyrics": "[00:01]hello"}),
             (":generateContent", gemini),
         ])
         with tempfile.TemporaryDirectory() as tmp:
@@ -367,21 +430,6 @@ class OverlayWindowStyleTest(unittest.TestCase):
         self.assertGreater(bandi_pc.effective_bg_alpha(0), 0)
         self.assertEqual(bandi_pc.effective_bg_alpha(0.5), 0.5)
         self.assertEqual(bandi_pc.effective_bg_alpha(2), 1.0)
-
-    def test_moved_overlay_position_clamps_to_screen(self):
-        import bandi_pc
-        # 오른쪽/아래로 밀어도 화면 밖으로 나가지 않는다
-        self.assertEqual(
-            bandi_pc.moved_overlay_position(700, 890, 20, 20, 1200, 80, 1920, 900),
-            (720, 900))
-        # 왼쪽/위로 밀어도 마찬가지
-        self.assertEqual(
-            bandi_pc.moved_overlay_position(10, 100, -20, -20, 1200, 80, 1920, 900),
-            (0, 80))
-        # 화면 안 이동은 그대로 반영
-        self.assertEqual(
-            bandi_pc.moved_overlay_position(360, 830, 20, -20, 1200, 80, 1920, 900),
-            (380, 810))
 
     def test_key_color_differs_from_text_presets(self):
         # 색상 키와 같은 색의 글자는 투명해져 사라지므로 프리셋과 겹치면 안 된다.

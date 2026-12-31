@@ -6,10 +6,12 @@ Android 앱(com.lyric.subtitle)의 LrcParser / LyricsRepository 동작을
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import re
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -73,8 +75,8 @@ class ResolvedLyrics:
 # --------------------------------------------------------------------------
 
 _TITLE_NOISE_RE = re.compile(
-    r"\s*[\(\[](official\s*(mv|music\s*video|audio|video|lyric\s*video)?|"
-    r"lyric\s*video|mv|m/v|audio|hd|4k|lyrics?|full\s*ver\.?|live)[\)\]]\s*",
+    r"\s*[\(\[【](official\s*(mv|music\s*video|audio|video|lyric\s*video)?|"
+    r"lyric\s*video|mv|m/v|audio|hd|4k|lyrics?|full\s*ver\.?|live)[\)\]】]\s*",
     re.IGNORECASE,
 )
 
@@ -263,16 +265,121 @@ def _http_post_json(url: str, payload: dict, headers: dict, timeout: float = 60.
 # LRCLIB
 # --------------------------------------------------------------------------
 
+def _normalize_name(text: str) -> str:
+    """비교용 정규화: 전각/대소문자/구두점 차이를 없앤다."""
+    normalized = unicodedata.normalize("NFKC", text or "").casefold()
+    normalized = re.sub(r"[^\w\s]", " ", normalized, flags=re.UNICODE)
+    return re.sub(r"\s+", " ", normalized).strip()
+
+
+def _name_similarity(a: str, b: str) -> float:
+    """이름 두 개의 유사도 0~1. 단어 순서가 바뀐 경우(Yonezu, Kenshi)도 본다."""
+    na, nb = _normalize_name(a), _normalize_name(b)
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        return 1.0
+    ratio = difflib.SequenceMatcher(None, na, nb).ratio()
+    tokens_a, tokens_b = set(na.split()), set(nb.split())
+    if tokens_a and tokens_b:
+        common = len(tokens_a & tokens_b)
+        if common:
+            precision = common / len(tokens_a)
+            recall = common / len(tokens_b)
+            ratio = max(ratio, 2 * precision * recall / (precision + recall))
+    return ratio
+
+
+def _title_variants(title: str) -> list[str]:
+    """병기 제목의 부분들: 'Through the Night (밤편지)', 'ピースサイン - Peace Sign'."""
+    title = title or ""
+    variants = [title]
+    variants += re.split(r"\s+[-–—]\s+", title)
+    variants += re.findall(r"[\(\[【]([^\)\]】]+)[\)\]】]", title)
+    variants.append(re.sub(r"[\(\[【][^\)\]】]*[\)\]】]", " ", title))
+    return [v.strip() for v in variants if v and v.strip()]
+
+
+def _title_similarity(requested: str, candidate: str) -> float:
+    """제목 유사도. 병기된 제목은 부분별로도 비교한다."""
+    return max(
+        (_name_similarity(req, cand)
+         for req in _title_variants(requested)
+         for cand in _title_variants(candidate)),
+        default=0.0,
+    )
+
+
+def lrclib_match_score(title: str, artist: str,
+                       cand_title: str, cand_artist: str) -> float | None:
+    """LRCLIB 후보가 요청 곡과 같은 곡으로 볼 수 있으면 점수, 아니면 None.
+
+    예전에는 검색 결과를 길이만으로 골라서, 길이를 모르는 창 제목 감지에서는
+    사실상 첫 결과가 채택됐다. 'YELLOW GHOST' 검색 첫 결과가
+    'Ghost' - Yellow Ostrich라 전혀 다른 가사가 나온 게 그 예다.
+    그래서 제목/아티스트 일치를 먼저 검증하고, 기준 미달이면 버린다.
+    아티스트/곡이 뒤집혀 파싱된 경우도 반대 방향으로 한 번 더 본다.
+    """
+    def orientation(req_title: str, req_artist: str) -> float | None:
+        title_sim = _title_similarity(req_title, cand_title)
+        if not (req_artist or "").strip():
+            # 아티스트를 모르면 제목이 거의 정확히 맞아야 한다.
+            return title_sim if title_sim >= 0.8 else None
+        artist_sim = _name_similarity(req_artist, cand_artist)
+        combined = 0.65 * title_sim + 0.35 * artist_sim
+        # 제목이 정확하면 아티스트 표기가 다른 문자 체계(米津玄師 vs
+        # Kenshi Yonezu)여도 같은 곡으로 본다.
+        if title_sim >= 0.92:
+            return max(combined, title_sim)
+        if title_sim >= 0.5 and combined >= 0.62:
+            return combined
+        return None
+
+    scores = [s for s in (orientation(title, artist),
+                          orientation(artist, title) if artist else None)
+              if s is not None]
+    return max(scores) if scores else None
+
+
+def _synced_lyrics_of(item) -> str:
+    if not isinstance(item, dict):
+        return ""
+    synced = (item.get("syncedLyrics") or "").strip()
+    return synced if synced and synced != "null" else ""
+
+
 def fetch_synced_lrc(title: str, artist: str, duration_sec: int = 0) -> str | None:
-    """1) /api/get  2) /api/search 폴백(길이 가장 가까운 결과)."""
-    params = {"track_name": title, "artist_name": artist}
-    if duration_sec > 0:
-        params["duration"] = str(duration_sec)
-    get_url = "https://lrclib.net/api/get?" + urllib.parse.urlencode(params)
-    data = _http_get_json(get_url)
-    if isinstance(data, dict):
-        synced = (data.get("syncedLyrics") or "").strip()
-        if synced and synced != "null":
+    """1) /api/get  2) /api/search 폴백.
+
+    어느 경로든 응답의 trackName/artistName이 요청 곡과 맞는 후보만 쓴다.
+    맞는 후보가 없으면 다른 곡 가사를 보여주느니 None을 돌려준다.
+    """
+    title = clean_track_title(title)
+    artist = clean_artist_name(artist)
+
+    def try_get(req_title: str, req_artist: str) -> str | None:
+        if not req_title or not req_artist:
+            return None  # artist_name이 비면 LRCLIB가 400을 준다
+        params = {"track_name": req_title, "artist_name": req_artist}
+        if duration_sec > 0:
+            params["duration"] = str(duration_sec)
+        get_url = "https://lrclib.net/api/get?" + urllib.parse.urlencode(params)
+        data = _http_get_json(get_url)
+        synced = _synced_lyrics_of(data)
+        if not synced:
+            return None
+        if lrclib_match_score(title, artist, str(data.get("trackName") or ""),
+                              str(data.get("artistName") or "")) is None:
+            return None
+        return synced
+
+    synced = try_get(title, artist)
+    if synced:
+        return synced
+    if artist and artist.casefold() != title.casefold():
+        # 아티스트/곡이 뒤집혀 파싱됐을 수 있다 (예: '곡 - 아티스트' 제목).
+        synced = try_get(artist, title)
+        if synced:
             return synced
 
     query = f"{title} {artist}".strip()
@@ -281,20 +388,24 @@ def fetch_synced_lrc(title: str, artist: str, duration_sec: int = 0) -> str | No
     if not isinstance(results, list):
         return None
     best_lrc: str | None = None
-    best_diff: float | None = None
+    best_score: float | None = None
     for item in results:
-        if not isinstance(item, dict):
+        synced = _synced_lyrics_of(item)
+        if not synced:
             continue
-        synced = (item.get("syncedLyrics") or "").strip()
-        if not synced or synced == "null":
+        score = lrclib_match_score(title, artist,
+                                   str(item.get("trackName") or ""),
+                                   str(item.get("artistName") or ""))
+        if score is None:
             continue
         item_duration = item.get("duration") or 0
-        if duration_sec > 0 and isinstance(item_duration, (int, float)) and item_duration > 0:
-            diff = abs(float(item_duration) - duration_sec)
-        else:
-            diff = 0.0
-        if best_diff is None or diff < best_diff:
-            best_diff = diff
+        if duration_sec > 0 and isinstance(item_duration, (int, float)) \
+                and item_duration > 0:
+            # 같은 곡의 버전이 여럿이면 길이가 가까운 쪽을 고르되,
+            # 길이 차이가 제목/아티스트 일치를 뒤집지는 않게 한다.
+            score -= min(abs(float(item_duration) - duration_sec) / 300.0, 0.2)
+        if best_score is None or score > best_score:
+            best_score = score
             best_lrc = synced
     return best_lrc
 
@@ -420,7 +531,8 @@ class LyricsCache:
         self.cache_dir = cache_dir or (default_data_dir() / "cache")
 
     def _key(self, title, artist, duration_sec, has_key, model) -> str:
-        raw = f"{title}|{artist}|{duration_sec}|auto|{has_key}|{model}"
+        # v2: LRCLIB 후보 검증 전에 잘못 매칭돼 저장된 캐시를 무효화한다.
+        raw = f"v2|{title}|{artist}|{duration_sec}|auto|{has_key}|{model}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
     def read(self, title, artist, duration_sec, has_key, model) -> list[LyricLine] | None:

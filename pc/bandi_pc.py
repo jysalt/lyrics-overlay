@@ -151,14 +151,6 @@ def clamp_overlay_position(x: int, bottom: int, width: int, height: int,
             max(height, min(int(bottom), screen_h)))
 
 
-def moved_overlay_position(x: int, bottom: int, dx: int, dy: int, width: int,
-                           height: int, screen_w: int,
-                           screen_h: int) -> tuple[int, int]:
-    """위치 조정 버튼용: dx/dy만큼 옮긴 뒤 화면 안으로 제한한다."""
-    return clamp_overlay_position(x + dx, bottom + dy, width, height,
-                                  screen_w, screen_h)
-
-
 def load_config(path: Path) -> dict:
     config = dict(DEFAULT_CONFIG)
     try:
@@ -508,19 +500,6 @@ class BandiPC:
         ttk.Scale(sliders, from_=0.0, to=1.0, variable=self.alpha_var, length=180,
                   command=lambda _v: self._on_display_setting()).grid(row=1, column=1)
 
-        # 위치 조정: 클릭 통과가 켜져 있거나 배경이 투명해 드래그가
-        # 안 잡힐 때도 여기서 옮길 수 있다. 곡이 없을 때는 잠깐 미리 보여준다.
-        position_row = ttk.Frame(frame)
-        position_row.pack(anchor="w", **pad)
-        ttk.Label(position_row, text="자막 위치").pack(side="left", padx=2)
-        for label, dx, dy in (("←", -20, 0), ("↑", 0, -20),
-                              ("↓", 0, 20), ("→", 20, 0)):
-            ttk.Button(position_row, text=label, width=3,
-                       command=lambda dx=dx, dy=dy: self._move_overlay(dx, dy)
-                       ).pack(side="left", padx=1)
-        ttk.Button(position_row, text="가운데 아래로",
-                   command=self._reset_overlay_position).pack(side="left", padx=4)
-
         ttk.Separator(frame).pack(fill="x", pady=10)
 
         # Gemini 설정
@@ -701,28 +680,6 @@ class BandiPC:
             self._save_config()
         self._drag_moved = False
         self._show_position_preview()  # 곡이 없으면 잠깐 더 보여주고 숨김
-
-    def _move_overlay(self, dx: int, dy: int) -> None:
-        """설정 창 위치 버튼으로 자막 띠를 옮기고 바로 저장한다."""
-        height = self._overlay_height()
-        self.overlay_x, self.overlay_bottom = moved_overlay_position(
-            self.overlay_x, self.overlay_bottom, dx, dy, self.overlay_width,
-            height, self.overlay.winfo_screenwidth(),
-            self.overlay.winfo_screenheight())
-        self._place_overlay()
-        self._collect_config()
-        self._save_config()
-        self._show_position_preview()
-
-    def _reset_overlay_position(self) -> None:
-        screen_w = self.overlay.winfo_screenwidth()
-        screen_h = self.overlay.winfo_screenheight()
-        self.overlay_x = (screen_w - self.overlay_width) // 2
-        self.overlay_bottom = screen_h - 70
-        self._place_overlay()
-        self._collect_config()
-        self._save_config()
-        self._show_position_preview()
 
     def _cancel_position_preview(self) -> None:
         after_id = getattr(self, "_preview_after_id", None)
