@@ -322,6 +322,29 @@ class OverlayWindowStyleTest(unittest.TestCase):
             path.write_text(json.dumps({"alpha": 0.2}), encoding="utf-8")
             self.assertEqual(bandi_pc.load_config(path)["alpha"], 0.2)
 
+    def test_effective_bg_alpha_keeps_drag_hit_area(self):
+        # 배경 알파 0이면 Windows에서 클릭이 통과해 드래그가 안 잡힌다.
+        import bandi_pc
+        self.assertEqual(bandi_pc.effective_bg_alpha(0), bandi_pc.MIN_BG_HIT_ALPHA)
+        self.assertGreater(bandi_pc.effective_bg_alpha(0), 0)
+        self.assertEqual(bandi_pc.effective_bg_alpha(0.5), 0.5)
+        self.assertEqual(bandi_pc.effective_bg_alpha(2), 1.0)
+
+    def test_moved_overlay_position_clamps_to_screen(self):
+        import bandi_pc
+        # 오른쪽/아래로 밀어도 화면 밖으로 나가지 않는다
+        self.assertEqual(
+            bandi_pc.moved_overlay_position(700, 890, 20, 20, 1200, 80, 1920, 900),
+            (720, 900))
+        # 왼쪽/위로 밀어도 마찬가지
+        self.assertEqual(
+            bandi_pc.moved_overlay_position(10, 100, -20, -20, 1200, 80, 1920, 900),
+            (0, 80))
+        # 화면 안 이동은 그대로 반영
+        self.assertEqual(
+            bandi_pc.moved_overlay_position(360, 830, 20, -20, 1200, 80, 1920, 900),
+            (380, 810))
+
     def test_key_color_differs_from_text_presets(self):
         # 색상 키와 같은 색의 글자는 투명해져 사라지므로 프리셋과 겹치면 안 된다.
         import bandi_pc

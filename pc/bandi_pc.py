@@ -128,6 +128,32 @@ def clamp_alpha(value) -> float:
     return max(0.0, min(1.0, alpha))
 
 
+# 배경 알파가 정확히 0이면 Windows 레이어드 창이 클릭을 아래 창으로
+# 통과시켜 버려, 글자 창의 투명 영역과 함께 드래그할 곳이 글자 픽셀뿐이
+# 된다. 눈에 거의 안 보이는 1%는 남겨 배경 띠 전체로 드래그할 수 있게 한다.
+MIN_BG_HIT_ALPHA = 0.01
+
+
+def effective_bg_alpha(value) -> float:
+    """실제로 배경 창에 거는 알파. 0이어도 클릭(드래그)은 받게 최소값을 둔다."""
+    return max(MIN_BG_HIT_ALPHA, clamp_alpha(value))
+
+
+def clamp_overlay_position(x: int, bottom: int, width: int, height: int,
+                           screen_w: int, screen_h: int) -> tuple[int, int]:
+    """자막 띠 위치를 화면 안으로 제한한다. (x, 아래쪽 y)"""
+    return (max(0, min(int(x), max(0, screen_w - width))),
+            max(height, min(int(bottom), screen_h)))
+
+
+def moved_overlay_position(x: int, bottom: int, dx: int, dy: int, width: int,
+                           height: int, screen_w: int,
+                           screen_h: int) -> tuple[int, int]:
+    """위치 조정 버튼용: dx/dy만큼 옮긴 뒤 화면 안으로 제한한다."""
+    return clamp_overlay_position(x + dx, bottom + dy, width, height,
+                                  screen_w, screen_h)
+
+
 def load_config(path: Path) -> dict:
     config = dict(DEFAULT_CONFIG)
     try:
@@ -438,6 +464,19 @@ class BandiPC:
         ttk.Scale(sliders, from_=0.0, to=1.0, variable=self.alpha_var, length=180,
                   command=lambda _v: self._on_display_setting()).grid(row=1, column=1)
 
+        # 위치 조정: 클릭 통과가 켜져 있거나 배경이 투명해 드래그가
+        # 안 잡힐 때도 여기서 옮길 수 있다. 곡이 없을 때는 잠깐 미리 보여준다.
+        position_row = ttk.Frame(frame)
+        position_row.pack(anchor="w", **pad)
+        ttk.Label(position_row, text="자막 위치").pack(side="left", padx=2)
+        for label, dx, dy in (("←", -20, 0), ("↑", 0, -20),
+                              ("↓", 0, 20), ("→", 20, 0)):
+            ttk.Button(position_row, text=label, width=3,
+                       command=lambda dx=dx, dy=dy: self._move_overlay(dx, dy)
+                       ).pack(side="left", padx=1)
+        ttk.Button(position_row, text="가운데 아래로",
+                   command=self._reset_overlay_position).pack(side="left", padx=4)
+
         ttk.Separator(frame).pack(fill="x", pady=10)
 
         # Gemini 설정
@@ -516,8 +555,12 @@ class BandiPC:
                        bg_window, self.overlay_bg_frame):
             widget.bind("<ButtonPress-1>", self._drag_start)
             widget.bind("<B1-Motion>", self._drag_move)
+            widget.bind("<ButtonRelease-1>", self._drag_end)
             widget.bind("<Double-Button-1>", self._show_control_window)
         self._drag_offset = (0, 0)
+        self._dragging = False
+        self._drag_moved = False
+        self._preview_after_id = None
         overlay.update_idletasks()
         bg_window.update_idletasks()
         self._apply_overlay_exstyle()
@@ -571,26 +614,100 @@ class BandiPC:
         self.overlay_frame.configure(height=height)
         screen_w = self.overlay.winfo_screenwidth()
         screen_h = self.overlay.winfo_screenheight()
-        x = max(0, min(self.overlay_x, screen_w - self.overlay_width))
-        bottom = max(height, min(self.overlay_bottom, screen_h))
+        x, bottom = clamp_overlay_position(
+            self.overlay_x, self.overlay_bottom, self.overlay_width,
+            height, screen_w, screen_h)
         self.overlay_x, self.overlay_bottom = x, bottom
         geometry = f"{self.overlay_width}x{height}+{x}+{bottom - height}"
         self.overlay_bg.geometry(geometry)  # 배경/글자 창 위치·크기 동기화
         self.overlay.geometry(geometry)
-        self._restack_overlay()
+        # 드래그 중에는 매 움직임마다 글자 창을 다시 올리지 않는다.
+        # (Windows에서 implicit grab 중인 창 위로 다른 창을 올리면
+        #  모션 이벤트가 끊길 수 있어, 순서는 드래그 시작/끝에만 맞춘다.)
+        if not getattr(self, "_dragging", False):
+            self._restack_overlay()
 
     def _drag_start(self, event) -> None:
+        self._cancel_position_preview()  # 미리보기 타이머가 드래그 중 숨기지 않게
         self._restack_overlay()  # 배경 창 클릭으로 글자가 덮이지 않게
+        self._dragging = True
+        self._drag_moved = False
         self._drag_offset = (event.x_root - self.overlay.winfo_x(),
                              event.y_root - self.overlay.winfo_y())
 
     def _drag_move(self, event) -> None:
         if self.click_through_var.get():
             return
+        self._drag_moved = True
         self.overlay_x = event.x_root - self._drag_offset[0]
         top = event.y_root - self._drag_offset[1]
         self.overlay_bottom = top + self.overlay.winfo_height()
         self._place_overlay()
+
+    def _drag_end(self, _event=None) -> None:
+        was_dragging = getattr(self, "_dragging", False)
+        self._dragging = False
+        if not was_dragging:
+            return
+        self._restack_overlay()
+        if self._drag_moved:
+            # 종료/설정 변경 전까지 기다리지 않고 바로 저장한다.
+            # (exe 교체나 강제 종료 뒤 위치가 원래대로 돌아가는 문제 방지)
+            self._collect_config()
+            self._save_config()
+        self._drag_moved = False
+        self._show_position_preview()  # 곡이 없으면 잠깐 더 보여주고 숨김
+
+    def _move_overlay(self, dx: int, dy: int) -> None:
+        """설정 창 위치 버튼으로 자막 띠를 옮기고 바로 저장한다."""
+        height = self._overlay_height()
+        self.overlay_x, self.overlay_bottom = moved_overlay_position(
+            self.overlay_x, self.overlay_bottom, dx, dy, self.overlay_width,
+            height, self.overlay.winfo_screenwidth(),
+            self.overlay.winfo_screenheight())
+        self._place_overlay()
+        self._collect_config()
+        self._save_config()
+        self._show_position_preview()
+
+    def _reset_overlay_position(self) -> None:
+        screen_w = self.overlay.winfo_screenwidth()
+        screen_h = self.overlay.winfo_screenheight()
+        self.overlay_x = (screen_w - self.overlay_width) // 2
+        self.overlay_bottom = screen_h - 70
+        self._place_overlay()
+        self._collect_config()
+        self._save_config()
+        self._show_position_preview()
+
+    def _cancel_position_preview(self) -> None:
+        after_id = getattr(self, "_preview_after_id", None)
+        if after_id is not None:
+            try:
+                self.root.after_cancel(after_id)
+            except tk.TclError:
+                pass
+            self._preview_after_id = None
+
+    def _show_position_preview(self) -> None:
+        """곡이 없어 자막이 숨겨진 상태에서도 위치를 확인할 수 있게 잠깐 띄운다."""
+        self._cancel_position_preview()
+        if self.overlay_visible_var.get() and self.song_detected:
+            return  # 이미 표시 중이면 그대로 둔다
+        self._apply_overlay_exstyle()
+        if self._bg_only_alpha:
+            self.overlay_bg.deiconify()
+        self.overlay.deiconify()
+        self._apply_overlay_exstyle()
+        self.overlay_bg.attributes("-topmost", True)
+        self.overlay.attributes("-topmost", True)
+        self._place_overlay()
+        self._preview_after_id = self.root.after(
+            3000, self._end_position_preview)
+
+    def _end_position_preview(self) -> None:
+        self._preview_after_id = None
+        self._refresh_overlay_visibility()
 
     def _apply_overlay_exstyle(self) -> None:
         """Windows: 오버레이를 도구 창으로 만들어 작업 보기/Alt+Tab에 안 뜨게 한다.
@@ -644,7 +761,8 @@ class BandiPC:
             self.label_pronunciation.pack_forget()
         # 투명도는 배경 창에만 적용한다. 글자 창은 -alpha를 건드리지
         # 않아야 색상 키 투명이 유지되고 글자가 항상 또렷하게 보인다.
-        alpha = clamp_alpha(self.alpha_var.get())
+        # 알파 0이면 클릭이 통과해 드래그가 안 잡히므로 최소 1%는 남긴다.
+        alpha = effective_bg_alpha(self.alpha_var.get())
         try:
             if self._bg_only_alpha:
                 self.overlay_bg.attributes("-alpha", alpha)
