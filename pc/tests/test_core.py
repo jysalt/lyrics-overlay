@@ -1,0 +1,246 @@
+"""반디가사 PC 단위 테스트. 실행: python -m unittest discover -s tests -v
+
+네트워크는 urlopen을 목(mock)으로 대체하므로 오프라인에서도 돌아간다.
+"""
+
+import io
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import detect as detect_mod
+import lyrics_core as core
+
+
+class FakeResponse(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+        return False
+
+
+def fake_urlopen_factory(routes):
+    """routes: [(url 부분 문자열, 응답 객체)] 순서대로 매칭."""
+    calls = []
+
+    def fake_urlopen(req, timeout=None):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        calls.append(req)
+        for needle, payload in routes:
+            if needle in url:
+                body = payload if isinstance(payload, str) else json.dumps(payload)
+                return FakeResponse(body.encode("utf-8"))
+        raise OSError(f"no fake route for {url}")
+
+    fake_urlopen.calls = calls
+    return fake_urlopen
+
+
+class LrcParserTest(unittest.TestCase):
+    def test_basic_and_fraction(self):
+        lines = core.parse_lrc("[00:01.50]first\n[00:03]second\n[01:02.345]third")
+        self.assertEqual([l.time_ms for l in lines], [1500, 3000, 62345])
+        self.assertEqual([l.text for l in lines], ["first", "second", "third"])
+
+    def test_offset_subtracted(self):
+        lines = core.parse_lrc("[offset:+500]\n[00:10.00]line")
+        self.assertEqual(lines[0].time_ms, 9500)
+
+    def test_multi_timestamp_meta_and_dedupe(self):
+        raw = "[ti:Song]\n[ar:Artist]\n[00:05.00][00:20.00]chorus\n[00:05.00]chorus\n\nplain"
+        lines = core.parse_lrc(raw)
+        self.assertEqual([(l.time_ms, l.text) for l in lines],
+                         [(5000, "chorus"), (20000, "chorus")])
+
+    def test_find_active_index(self):
+        lines = core.parse_lrc("[00:05]a\n[00:10]b")
+        self.assertEqual(core.find_active_index(lines, 0), -1)
+        self.assertEqual(core.find_active_index(lines, 5000), 0)
+        self.assertEqual(core.find_active_index(lines, 99999), 1)
+        self.assertEqual(core.find_active_index([], 0), -1)
+
+
+class TitleCleanTest(unittest.TestCase):
+    def test_clean_track_title(self):
+        self.assertEqual(core.clean_track_title("Song (Official MV)"), "Song")
+        self.assertEqual(core.clean_track_title("Song [4K]"), "Song")
+
+    def test_clean_artist(self):
+        self.assertEqual(core.clean_artist_name("Artist - Topic"), "Artist")
+        self.assertEqual(core.clean_artist_name("ArtistVEVO"), "Artist")
+
+    def test_migrate_model(self):
+        self.assertEqual(core.migrate_model(""), core.DEFAULT_MODEL)
+        self.assertEqual(core.migrate_model("gemini-2.5-flash"), core.DEFAULT_MODEL)
+        self.assertEqual(core.migrate_model("gemini-3.5-flash-lite"), "gemini-3.5-flash-lite")
+
+
+class DetectParseTest(unittest.TestCase):
+    def test_spotify_playing_and_paused(self):
+        d = detect_mod.parse_window_title("IU - 밤편지", "Spotify.exe")
+        self.assertTrue(d.playing)
+        self.assertEqual((d.track.artist, d.track.title), ("IU", "밤편지"))
+        paused = detect_mod.parse_window_title("Spotify Premium", "Spotify.exe")
+        self.assertFalse(paused.playing)
+        self.assertIsNone(paused.track)
+
+    def test_youtube_variants(self):
+        d = detect_mod.parse_window_title("(3) IU - 밤편지 (Official MV) - YouTube", "chrome.exe")
+        self.assertEqual(d.source, "youtube")
+        self.assertEqual((d.track.artist, d.track.title), ("IU", "밤편지"))
+
+        d = detect_mod.parse_window_title("아이유 '밤편지' MV - YouTube", "chrome.exe")
+        self.assertEqual((d.track.artist, d.track.title), ("아이유", "밤편지"))
+
+        d = detect_mod.parse_window_title("Song - Artist - YouTube Music", "msedge.exe")
+        self.assertEqual(d.source, "youtube_music")
+
+        home = detect_mod.parse_window_title("YouTube", "chrome.exe")
+        self.assertIsNone(home)  # 접미사가 없으면 음악 창으로 보지 않음
+
+    def test_vlc_and_unknown(self):
+        d = detect_mod.parse_window_title("Artist_-_Song.mp3 - VLC media player", "vlc.exe")
+        self.assertEqual(d.source, "vlc")
+        self.assertIsNone(detect_mod.parse_window_title("문서 - 메모장", "notepad.exe"))
+        self.assertIsNone(detect_mod.parse_window_title("", "chrome.exe"))
+
+    def test_choose_prefers_foreground_playing(self):
+        spotify = detect_mod.parse_window_title("A - One", "Spotify.exe")
+        youtube = detect_mod.parse_window_title("B - Two - YouTube", "chrome.exe")
+        youtube.foreground = True
+        chosen = detect_mod.choose_detection([spotify, youtube])
+        self.assertEqual(chosen.source, "youtube")
+
+    def test_non_windows_fallback(self):
+        if sys.platform != "win32":
+            self.assertEqual(detect_mod.list_window_titles(), [])
+            self.assertIsNone(detect_mod.detect_current())
+
+
+class ClockTest(unittest.TestCase):
+    def test_pause_resume_offset_seek(self):
+        now = [100.0]
+        clock = core.TrackClock(now_fn=lambda: now[0])
+        clock.start(0)
+        now[0] += 10
+        self.assertEqual(clock.position_ms(), 10_000)
+        clock.pause()
+        now[0] += 30
+        self.assertEqual(clock.position_ms(), 10_000)
+        clock.resume()
+        now[0] += 5
+        clock.offset_ms = 500
+        self.assertEqual(clock.position_ms(), 15_500)
+        clock.seek(60_000)
+        self.assertEqual(clock.raw_position_ms(), 60_000)
+
+    def test_parse_time_input(self):
+        self.assertEqual(core.parse_time_input("1:23"), 83_000)
+        self.assertEqual(core.parse_time_input("83"), 83_000)
+        self.assertIsNone(core.parse_time_input("abc"))
+        self.assertIsNone(core.parse_time_input(""))
+
+
+class LrclibTest(unittest.TestCase):
+    def test_get_hit(self):
+        fake = fake_urlopen_factory([
+            ("/api/get", {"syncedLyrics": "[00:01]hello"}),
+        ])
+        with mock.patch.object(core.urllib.request, "urlopen", fake):
+            self.assertEqual(core.fetch_synced_lrc("Song", "Artist", 200), "[00:01]hello")
+        self.assertIn("track_name=Song", fake.calls[0].full_url)
+        self.assertIn("duration=200", fake.calls[0].full_url)
+
+    def test_search_fallback_closest_duration(self):
+        fake = fake_urlopen_factory([
+            ("/api/get", "<html>not json</html>"),
+            ("/api/search", [
+                {"syncedLyrics": "[00:01]far", "duration": 300},
+                {"syncedLyrics": "[00:01]near", "duration": 201},
+                {"syncedLyrics": None, "duration": 200},
+            ]),
+        ])
+        with mock.patch.object(core.urllib.request, "urlopen", fake):
+            self.assertEqual(core.fetch_synced_lrc("Song", "Artist", 200), "[00:01]near")
+        self.assertEqual(len(fake.calls), 2)
+
+
+class GeminiTest(unittest.TestCase):
+    def test_payload_schema_and_tone(self):
+        lines = [core.LyricLine(id=0, time_ms=0, text="hello")]
+        payload = core.build_gemini_payload(lines, "Song", "Artist")
+        config = payload["generationConfig"]
+        self.assertEqual(config["responseMimeType"], "application/json")
+        self.assertEqual(config["thinkingConfig"], {"thinkingLevel": "MINIMAL"})
+        props = config["responseSchema"]["items"]["properties"]
+        self.assertEqual(set(props), {"id", "ko", "pron"})
+        prompt = payload["contents"][0]["parts"][0]["text"]
+        self.assertIn("Song / Artist: Artist", prompt)
+
+    def test_translate_request_and_parse(self):
+        response = {"candidates": [{"content": {"parts": [
+            {"text": json.dumps([{"id": 0, "ko": "안녕", "pron": "헬로"}])}
+        ]}}]}
+        fake = fake_urlopen_factory([(":generateContent", response)])
+        lines = [core.LyricLine(id=0, time_ms=0, text="hello")]
+        with mock.patch.object(core.urllib.request, "urlopen", fake):
+            result = core.translate_lines(lines, "Song", "Artist", "KEY123", "")
+        self.assertEqual(result[0].ko, "안녕")
+        self.assertEqual(result[0].pron, "헬로")
+        req = fake.calls[0]
+        self.assertIn("gemini-3.5-flash-lite:generateContent", req.full_url)
+        headers = {k.lower(): v for k, v in req.header_items()}
+        self.assertEqual(headers.get("x-goog-api-key"), "KEY123")
+
+    def test_parse_bad_response(self):
+        self.assertEqual(core.parse_gemini_response(None), {})
+        self.assertEqual(core.parse_gemini_response({"candidates": []}), {})
+
+
+class LoadLyricsTest(unittest.TestCase):
+    def test_no_key_original_only_and_cache(self):
+        fake = fake_urlopen_factory([
+            ("/api/get", {"syncedLyrics": "[00:01]hello\n[00:03]world"}),
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = core.LyricsCache(Path(tmp))
+            track = core.Track(title="Song", artist="Artist")
+            with mock.patch.object(core.urllib.request, "urlopen", fake):
+                resolved = core.load_lyrics(track, "", "", cache)
+            self.assertEqual(len(resolved.lines), 2)
+            self.assertIn("API 키 미설정", resolved.status_note)
+            # 두 번째 로딩은 캐시에서 (네트워크 없이)
+            with mock.patch.object(core.urllib.request, "urlopen",
+                                   side_effect=AssertionError("network called")):
+                again = core.load_lyrics(track, "", "", cache)
+            self.assertEqual(again.status_note, "캐시")
+
+    def test_raw_ready_before_translation(self):
+        events = []
+        gemini = {"candidates": [{"content": {"parts": [
+            {"text": json.dumps([{"id": 0, "ko": "안녕", "pron": ""}])}
+        ]}}]}
+        fake = fake_urlopen_factory([
+            ("/api/get", {"syncedLyrics": "[00:01]hello"}),
+            (":generateContent", gemini),
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = core.LyricsCache(Path(tmp))
+            with mock.patch.object(core.urllib.request, "urlopen", fake):
+                resolved = core.load_lyrics(
+                    core.Track(title="Song", artist="Artist"), "KEY", "", cache,
+                    on_raw_ready=lambda r: events.append(r.status_note))
+            self.assertEqual(events, ["원문 표시 중 (번역 중…)"])
+            self.assertEqual(resolved.lines[0].ko, "안녕")
+            self.assertEqual(resolved.status_note, "번역 완료")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -125,7 +125,7 @@ class OverlayLyricsService : Service() {
                     return@collect
                 }
 
-                val signature = "${track.songKey}|${settings.toneMode.key}|${settings.showPronunciation}|${settings.geminiModel}|${settings.geminiApiKey.hashCode()}"
+                val signature = "${track.songKey}|${settings.showPronunciation}|${settings.geminiModel}|${settings.geminiApiKey.hashCode()}"
                 if (signature != lastLoadedSignature) {
                     lastLoadedSignature = signature
                     currentSongKey = track.songKey
@@ -292,6 +292,9 @@ class OverlayLyricsService : Service() {
         }
     }
 
+    private fun withAlpha(color: Int, alpha: Float): Int =
+        Color.argb((alpha.coerceIn(0f, 1f) * 255).toInt(), Color.red(color), Color.green(color), Color.blue(color))
+
     private fun applyOverlayStyle() {
         val view = overlayView ?: return
         val params = layoutParams ?: return
@@ -313,15 +316,15 @@ class OverlayLyricsService : Service() {
         val textAlpha = (currentSettings.textOpacity / windowAlpha).coerceAtMost(1f)
         primaryText?.apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, currentSettings.fontSizeSp)
-            setTextColor(Color.argb((textAlpha * 255).toInt(), 255, 255, 255))
+            setTextColor(withAlpha(currentSettings.originalColor, textAlpha))
         }
         pronText?.apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, (currentSettings.fontSizeSp * 0.72f).coerceAtLeast(10f))
-            setTextColor(Color.argb((textAlpha * 0.75f * 255).toInt(), 184, 215, 255))
+            setTextColor(withAlpha(currentSettings.pronunciationColor, textAlpha * 0.75f))
         }
         translatedText?.apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, (currentSettings.fontSizeSp * 0.92f).coerceAtLeast(11f))
-            setTextColor(Color.argb((textAlpha * 0.92f * 255).toInt(), 245, 226, 138))
+            setTextColor(withAlpha(currentSettings.translatedColor, textAlpha * 0.92f))
         }
 
         params.flags = buildWindowFlags(currentSettings.touchLocked)

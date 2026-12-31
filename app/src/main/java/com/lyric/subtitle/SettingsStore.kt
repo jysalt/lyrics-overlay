@@ -18,7 +18,9 @@ private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(na
 data class OverlaySettings(
     val geminiApiKey: String = "",
     val geminiModel: String = SettingsStore.DEFAULT_MODEL,
-    val toneMode: ToneMode = ToneMode.AUTO,
+    val originalColor: Int = LyricColors.DEFAULT_ORIGINAL,
+    val translatedColor: Int = LyricColors.DEFAULT_TRANSLATED,
+    val pronunciationColor: Int = LyricColors.DEFAULT_PRONUNCIATION,
     val showPronunciation: Boolean = false,
     val touchLocked: Boolean = false,
     val autoHideWhenPaused: Boolean = true,
@@ -38,7 +40,9 @@ class SettingsStore(private val context: Context) {
         OverlaySettings(
             geminiApiKey = prefs[KEY_GEMINI_API_KEY].orEmpty(),
             geminiModel = migratedModel,
-            toneMode = ToneMode.fromKey(prefs[KEY_TONE_MODE]),
+            originalColor = prefs[KEY_ORIGINAL_COLOR] ?: LyricColors.DEFAULT_ORIGINAL,
+            translatedColor = prefs[KEY_TRANSLATED_COLOR] ?: LyricColors.DEFAULT_TRANSLATED,
+            pronunciationColor = prefs[KEY_PRON_COLOR] ?: LyricColors.DEFAULT_PRONUNCIATION,
             showPronunciation = prefs[KEY_SHOW_PRON] ?: false,
             touchLocked = prefs[KEY_TOUCH_LOCKED] ?: false,
             autoHideWhenPaused = prefs[KEY_AUTO_HIDE] ?: true,
@@ -70,8 +74,16 @@ class SettingsStore(private val context: Context) {
         context.dataStore.edit { it[KEY_GEMINI_MODEL] = cleaned }
     }
 
-    suspend fun setToneMode(mode: ToneMode) {
-        context.dataStore.edit { it[KEY_TONE_MODE] = mode.key }
+    suspend fun setOriginalColor(color: Int) {
+        context.dataStore.edit { it[KEY_ORIGINAL_COLOR] = color }
+    }
+
+    suspend fun setTranslatedColor(color: Int) {
+        context.dataStore.edit { it[KEY_TRANSLATED_COLOR] = color }
+    }
+
+    suspend fun setPronunciationColor(color: Int) {
+        context.dataStore.edit { it[KEY_PRON_COLOR] = color }
     }
 
     suspend fun setShowPronunciation(enabled: Boolean) {
@@ -131,7 +143,9 @@ class SettingsStore(private val context: Context) {
 
         private val KEY_GEMINI_API_KEY = stringPreferencesKey("gemini_api_key")
         private val KEY_GEMINI_MODEL = stringPreferencesKey("gemini_model")
-        private val KEY_TONE_MODE = stringPreferencesKey("tone_mode")
+        private val KEY_ORIGINAL_COLOR = intPreferencesKey("original_color")
+        private val KEY_TRANSLATED_COLOR = intPreferencesKey("translated_color")
+        private val KEY_PRON_COLOR = intPreferencesKey("pronunciation_color")
         private val KEY_SHOW_PRON = booleanPreferencesKey("show_pronunciation")
         private val KEY_TOUCH_LOCKED = booleanPreferencesKey("touch_locked")
         private val KEY_AUTO_HIDE = booleanPreferencesKey("auto_hide_when_paused")

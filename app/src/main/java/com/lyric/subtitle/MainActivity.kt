@@ -13,7 +13,13 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -31,7 +37,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -314,18 +319,23 @@ private fun LyricsControlScreen(
                 )
             }
 
-            // 3. Tone & Sync & Appearance
-            SectionCard(title = "번역 말투 · 싱크 · 모양") {
-                Text("번역 말투", style = MaterialTheme.typography.labelLarge)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ToneMode.entries.forEach { mode ->
-                        FilterChip(
-                            selected = settings.toneMode == mode,
-                            onClick = { scope.launch { settingsStore.setToneMode(mode) } },
-                            label = { Text(mode.label) },
-                        )
-                    }
-                }
+            // 3. Text colors, sync & appearance
+            SectionCard(title = "글자 색 · 싱크 · 모양") {
+                ColorPickerRow(
+                    label = "원문 색",
+                    selected = settings.originalColor,
+                    onSelect = { scope.launch { settingsStore.setOriginalColor(it) } },
+                )
+                ColorPickerRow(
+                    label = "번역 색",
+                    selected = settings.translatedColor,
+                    onSelect = { scope.launch { settingsStore.setTranslatedColor(it) } },
+                )
+                ColorPickerRow(
+                    label = "발음 색",
+                    selected = settings.pronunciationColor,
+                    onSelect = { scope.launch { settingsStore.setPronunciationColor(it) } },
+                )
 
                 Text(
                     "싱크 보정: ${String.format("%.1f", settings.syncOffsetMs / 1000f)}초",
@@ -442,6 +452,29 @@ private fun LyricsControlScreen(
             }
 
             Spacer(modifier = Modifier.height(24.dp))
+        }
+    }
+}
+
+@Composable
+private fun ColorPickerRow(label: String, selected: Int, onSelect: (Int) -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(label, style = MaterialTheme.typography.labelLarge)
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            LyricColors.PRESETS.forEach { preset ->
+                val isSelected = preset == selected
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .background(Color(preset), CircleShape)
+                        .border(
+                            width = if (isSelected) 3.dp else 1.dp,
+                            color = if (isSelected) Color.White else Color(0xFF3A4150),
+                            shape = CircleShape,
+                        )
+                        .clickable { onSelect(preset) },
+                )
+            }
         }
     }
 }

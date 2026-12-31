@@ -64,7 +64,6 @@ class LyricsRepository(private val context: Context) {
             title = cleanTitle,
             artist = cleanArtist,
             durationSec = track.durationMs / 1000,
-            tone = settings.toneMode.key,
             showPron = settings.showPronunciation,
             hasKey = canTranslate,
             model = model,
@@ -109,7 +108,6 @@ class LyricsRepository(private val context: Context) {
                 artist = cleanArtist,
                 apiKey = settings.geminiApiKey,
                 preferredModel = model,
-                tone = settings.toneMode,
                 includePron = settings.showPronunciation,
                 generation = generation,
             ) ?: baseLines
@@ -195,7 +193,6 @@ class LyricsRepository(private val context: Context) {
         artist: String,
         apiKey: String,
         preferredModel: String,
-        tone: ToneMode,
         includePron: Boolean,
         generation: Int,
     ): List<LyricLine>? {
@@ -207,7 +204,7 @@ class LyricsRepository(private val context: Context) {
             // A cancelled call throws and would otherwise fall through to the next model.
             if (generation != callGeneration.get()) return null
             val result = runCatching {
-                callGeminiOnce(lines, title, artist, apiKey, model, tone, includePron)
+                callGeminiOnce(lines, title, artist, apiKey, model, includePron)
             }.getOrNull()
             if (result != null) return result
         }
@@ -220,7 +217,6 @@ class LyricsRepository(private val context: Context) {
         artist: String,
         apiKey: String,
         model: String,
-        tone: ToneMode,
         includePron: Boolean,
     ): List<LyricLine>? {
         val inputArray = JSONArray()
@@ -241,7 +237,7 @@ class LyricsRepository(private val context: Context) {
         val prompt = buildString {
             appendLine("You are translating synchronized song lyrics into natural Korean subtitle lines.")
             appendLine("Song: $title / Artist: $artist")
-            appendLine(tone.promptHint)
+            appendLine("Choose natural Korean speech level that best fits the song's mood and voice (casual banmal for intimate/energetic lyrics, polite haeyoche for calm/gentle lyrics) and keep it consistent across the song.")
             appendLine("Keep each line concise so it fits cleanly on one mobile subtitle line.")
             appendLine(pronInstruction)
             appendLine("Preserve every item id exactly.")
@@ -385,12 +381,11 @@ class LyricsRepository(private val context: Context) {
         title: String,
         artist: String,
         durationSec: Long,
-        tone: String,
         showPron: Boolean,
         hasKey: Boolean,
         model: String,
     ): String {
-        val raw = "$title|$artist|$durationSec|$tone|$showPron|$hasKey|$model"
+        val raw = "$title|$artist|$durationSec|$showPron|$hasKey|$model"
         val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
         return digest.joinToString("") { "%02x".format(it) }.take(32)
     }

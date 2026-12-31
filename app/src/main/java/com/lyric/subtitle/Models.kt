@@ -1,25 +1,20 @@
 package com.lyric.subtitle
 
-enum class ToneMode(val key: String, val label: String, val promptHint: String) {
-    AUTO(
-        key = "auto",
-        label = "자동",
-        promptHint = "Choose natural Korean speech level that best fits the song's mood and voice (casual banmal for intimate/energetic lyrics, polite haeyoche for calm/gentle lyrics) and keep it consistent across the song."
-    ),
-    CASUAL(
-        key = "casual",
-        label = "반말",
-        promptHint = "Translate into natural, conversational Korean lyrics using casual speech (반말)."
-    ),
-    POLITE(
-        key = "polite",
-        label = "해요체",
-        promptHint = "Translate into natural, conversational Korean lyrics using gentle polite speech (해요체)."
-    );
-
-    companion object {
-        fun fromKey(key: String?): ToneMode = entries.firstOrNull { it.key == key } ?: AUTO
-    }
+/** Preset lyric text colors. Stored as ARGB ints in SettingsStore. */
+object LyricColors {
+    val PRESETS: List<Int> = listOf(
+        0xFFFFFFFF.toInt(), // white
+        0xFFF5E28A.toInt(), // yellow
+        0xFFB8D7FF.toInt(), // sky
+        0xFFFFB7D5.toInt(), // pink
+        0xFFA7F3C7.toInt(), // mint
+        0xFFFFC48F.toInt(), // orange
+        0xFFD5B8FF.toInt(), // lavender
+        0xFF9AA4B0.toInt(), // gray
+    )
+    const val DEFAULT_ORIGINAL: Int = 0xFFFFFFFF.toInt()
+    const val DEFAULT_TRANSLATED: Int = 0xFFF5E28A.toInt()
+    const val DEFAULT_PRONUNCIATION: Int = 0xFFB8D7FF.toInt()
 }
 
 data class PlaybackSnapshot(

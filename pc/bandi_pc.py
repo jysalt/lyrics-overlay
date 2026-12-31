@@ -1,0 +1,698 @@
+#!/usr/bin/env python3
+"""반디가사 PC - Windows 데스크톱 자막 오버레이.
+
+표준 라이브러리만 사용한다 (tkinter + urllib + ctypes).
+- 현재 곡 감지: Win32 창 제목 (Spotify / YouTube / YouTube Music / VLC 등)
+- 가사: LRCLIB 싱크 가사, 번역: Gemini (키 없으면 원문만)
+- 화면 하단 항상-위 자막 띠: 원문 + 번역 (+발음), 드래그 이동, 클릭 통과
+
+실행:  python bandi_pc.py     (자세한 사용법은 README.md)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import sys
+import threading
+import time
+import tkinter as tk
+from pathlib import Path
+from tkinter import font as tkfont
+from tkinter import ttk
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import detect as detect_mod
+from lyrics_core import (
+    DEFAULT_MODEL,
+    LyricsCache,
+    ResolvedLyrics,
+    Track,
+    TrackClock,
+    default_data_dir,
+    find_active_index,
+    format_ms,
+    load_lyrics,
+    migrate_model,
+    parse_time_input,
+)
+
+COLOR_PRESETS = {
+    "흰색": "#FFFFFF",
+    "노랑": "#F5E28A",
+    "하늘": "#B8D7FF",
+    "연두": "#B7F0AD",
+    "분홍": "#FFC2D4",
+    "주황": "#FFC078",
+    "회색": "#CCCCCC",
+    "검정": "#000000",
+}
+# Android 기본 색: 원문 흰색, 번역 노랑(#F5E28A), 발음 하늘(#B8D7FF)
+DEFAULT_CONFIG = {
+    "api_key": "",
+    "model": DEFAULT_MODEL,
+    "show_pron": False,
+    "click_through": False,
+    "auto_detect": True,
+    "font_size": 22,
+    "alpha": 0.85,
+    "color_original": "흰색",
+    "color_translation": "노랑",
+    "color_pronunciation": "하늘",
+    "sync_offset_ms": 0,
+    "overlay_x": None,
+    "overlay_bottom": None,
+}
+
+DETECT_INTERVAL_MS = 1500
+TICK_INTERVAL_MS = 200
+ABSENCE_PAUSE_SEC = 15.0  # 감지 창이 사라진 지 이만큼 지나면 시계 일시정지
+
+
+def load_config(path: Path) -> dict:
+    config = dict(DEFAULT_CONFIG)
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(saved, dict):
+            config.update({k: v for k, v in saved.items() if k in DEFAULT_CONFIG})
+    except (OSError, json.JSONDecodeError, ValueError):
+        pass
+    config["model"] = migrate_model(str(config.get("model") or ""))
+    return config
+
+
+class BandiPC:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.data_dir = default_data_dir()
+        self.config_path = self.data_dir / "config.json"
+        self.config = load_config(self.config_path)
+        self.cache = LyricsCache(self.data_dir / "cache")
+
+        self.track: Track | None = None
+        self.lines = []
+        self.status_note = ""
+        self.clock = TrackClock()
+        self.clock.offset_ms = int(self.config["sync_offset_ms"])
+        self.generation = 0
+        self.manual_override = False
+        self.paused_by_source = False
+        self.paused_by_absence = False
+        self.last_seen_at = 0.0
+        self.last_line_index = -2  # 강제 갱신용 센티넬
+        self.result_queue: queue.Queue = queue.Queue()
+
+        families = set(tkfont.families(root))
+        self.font_family = "Malgun Gothic" if "Malgun Gothic" in families else "TkDefaultFont"
+
+        self._build_control_window()
+        self._build_overlay()
+        self._apply_settings()
+        self._set_status(self._initial_status())
+
+        self.root.after(TICK_INTERVAL_MS, self._tick)
+        self.root.after(300, self._poll_detection)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    # ------------------------------------------------------------------ 설정
+    @property
+    def api_key(self) -> str:
+        # 환경변수가 설정 파일보다 우선한다.
+        return os.environ.get("GEMINI_API_KEY", "").strip() or str(self.config["api_key"]).strip()
+
+    def _save_config(self) -> None:
+        try:
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            self.config_path.write_text(
+                json.dumps(self.config, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+
+    def _initial_status(self) -> str:
+        if sys.platform != "win32":
+            return "자동 감지는 Windows에서만 동작해요. 수동 입력으로 곡을 지정하세요."
+        if not self.api_key:
+            return "곡을 감지하면 원문 가사를 표시해요. 번역을 원하면 Gemini API 키를 넣어주세요."
+        return "Spotify / YouTube 창 제목으로 현재 곡을 감지하는 중…"
+
+    # ------------------------------------------------------------- 제어 창
+    def _build_control_window(self) -> None:
+        root = self.root
+        root.title("반디가사 PC")
+        root.minsize(460, 560)
+
+        pad = {"padx": 10, "pady": 4}
+        frame = ttk.Frame(root)
+        frame.pack(fill="both", expand=True, **pad)
+
+        self.track_var = tk.StringVar(value="재생 중인 곡 없음")
+        ttk.Label(frame, textvariable=self.track_var,
+                  font=(self.font_family, 13, "bold"), wraplength=440).pack(anchor="w", **pad)
+        self.status_var = tk.StringVar(value="")
+        ttk.Label(frame, textvariable=self.status_var, wraplength=440).pack(anchor="w", **pad)
+        self.position_var = tk.StringVar(value="0:00")
+        ttk.Label(frame, textvariable=self.position_var).pack(anchor="w", **pad)
+
+        # 재생 제어
+        controls = ttk.Frame(frame)
+        controls.pack(anchor="w", **pad)
+        self.pause_button = ttk.Button(controls, text="일시정지 (Space)", command=self._toggle_pause)
+        self.pause_button.pack(side="left", padx=2)
+        ttk.Button(controls, text="처음부터 (R)", command=self._restart).pack(side="left", padx=2)
+        ttk.Button(controls, text="가사 다시 불러오기", command=self._reload_lyrics).pack(side="left", padx=2)
+
+        sync = ttk.Frame(frame)
+        sync.pack(anchor="w", **pad)
+        ttk.Label(sync, text="싱크 보정").pack(side="left")
+        ttk.Button(sync, text="-0.5초 [", width=9,
+                   command=lambda: self._adjust_sync(-500)).pack(side="left", padx=2)
+        ttk.Button(sync, text="+0.5초 ]", width=9,
+                   command=lambda: self._adjust_sync(500)).pack(side="left", padx=2)
+        self.sync_var = tk.StringVar()
+        ttk.Label(sync, textvariable=self.sync_var).pack(side="left", padx=4)
+        ttk.Button(sync, text="초기화", width=7,
+                   command=lambda: self._set_sync(0)).pack(side="left")
+        self._refresh_sync_label()
+
+        seek = ttk.Frame(frame)
+        seek.pack(anchor="w", **pad)
+        ttk.Label(seek, text="위치 이동 (분:초)").pack(side="left")
+        self.seek_var = tk.StringVar()
+        ttk.Entry(seek, textvariable=self.seek_var, width=9).pack(side="left", padx=4)
+        ttk.Button(seek, text="이동", command=self._seek).pack(side="left")
+
+        ttk.Separator(frame).pack(fill="x", pady=8)
+
+        # 수동 입력
+        ttk.Label(frame, text="수동 곡 입력 (자동 감지가 안 될 때)",
+                  font=(self.font_family, 11, "bold")).pack(anchor="w", **pad)
+        manual = ttk.Frame(frame)
+        manual.pack(anchor="w", **pad)
+        ttk.Label(manual, text="아티스트").grid(row=0, column=0, sticky="e", padx=2, pady=2)
+        self.manual_artist_var = tk.StringVar()
+        ttk.Entry(manual, textvariable=self.manual_artist_var, width=34).grid(row=0, column=1, pady=2)
+        ttk.Label(manual, text="곡 제목").grid(row=1, column=0, sticky="e", padx=2, pady=2)
+        self.manual_title_var = tk.StringVar()
+        title_entry = ttk.Entry(manual, textvariable=self.manual_title_var, width=34)
+        title_entry.grid(row=1, column=1, pady=2)
+        title_entry.bind("<Return>", lambda _e: self._start_manual())
+        ttk.Label(manual, text="길이(초, 선택)").grid(row=2, column=0, sticky="e", padx=2, pady=2)
+        self.manual_duration_var = tk.StringVar()
+        ttk.Entry(manual, textvariable=self.manual_duration_var, width=10).grid(
+            row=2, column=1, sticky="w", pady=2)
+        manual_buttons = ttk.Frame(frame)
+        manual_buttons.pack(anchor="w", **pad)
+        ttk.Button(manual_buttons, text="이 곡으로 시작 (지금부터 0초)",
+                   command=self._start_manual).pack(side="left", padx=2)
+        ttk.Button(manual_buttons, text="자동 감지로 복귀",
+                   command=self._resume_auto).pack(side="left", padx=2)
+        self.auto_detect_var = tk.BooleanVar(value=bool(self.config["auto_detect"]))
+        ttk.Checkbutton(frame, text="자동 감지 켜기", variable=self.auto_detect_var,
+                        command=self._on_auto_detect_toggle).pack(anchor="w", **pad)
+
+        ttk.Separator(frame).pack(fill="x", pady=8)
+
+        # 표시 설정
+        ttk.Label(frame, text="자막 표시", font=(self.font_family, 11, "bold")).pack(anchor="w", **pad)
+        self.show_pron_var = tk.BooleanVar(value=bool(self.config["show_pron"]))
+        ttk.Checkbutton(frame, text="한글 발음 표시 (P)", variable=self.show_pron_var,
+                        command=self._on_display_setting).pack(anchor="w", **pad)
+        self.click_through_var = tk.BooleanVar(value=bool(self.config["click_through"]))
+        ttk.Checkbutton(frame, text="클릭 통과 (T) — 켜면 자막 띠를 드래그할 수 없어요",
+                        variable=self.click_through_var,
+                        command=self._on_display_setting).pack(anchor="w", **pad)
+        self.overlay_visible_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(frame, text="자막 띠 표시 (H)", variable=self.overlay_visible_var,
+                        command=self._on_overlay_visibility).pack(anchor="w", **pad)
+
+        colors = ttk.Frame(frame)
+        colors.pack(anchor="w", **pad)
+        self.color_vars: dict[str, tk.StringVar] = {}
+        for row, (label, key) in enumerate([
+            ("원문 색", "color_original"),
+            ("번역 색", "color_translation"),
+            ("발음 색", "color_pronunciation"),
+        ]):
+            ttk.Label(colors, text=label).grid(row=row, column=0, sticky="e", padx=2, pady=2)
+            var = tk.StringVar(value=str(self.config[key]))
+            combo = ttk.Combobox(colors, textvariable=var, width=10, state="readonly",
+                                 values=list(COLOR_PRESETS.keys()))
+            combo.grid(row=row, column=1, pady=2)
+            combo.bind("<<ComboboxSelected>>", lambda _e: self._on_display_setting())
+            self.color_vars[key] = var
+
+        sliders = ttk.Frame(frame)
+        sliders.pack(anchor="w", **pad)
+        ttk.Label(sliders, text="글자 크기").grid(row=0, column=0, sticky="e", padx=2)
+        self.font_size_var = tk.IntVar(value=int(self.config["font_size"]))
+        ttk.Scale(sliders, from_=14, to=36, variable=self.font_size_var, length=180,
+                  command=lambda _v: self._on_display_setting()).grid(row=0, column=1)
+        ttk.Label(sliders, text="배경 투명도").grid(row=1, column=0, sticky="e", padx=2)
+        self.alpha_var = tk.DoubleVar(value=float(self.config["alpha"]))
+        ttk.Scale(sliders, from_=0.3, to=1.0, variable=self.alpha_var, length=180,
+                  command=lambda _v: self._on_display_setting()).grid(row=1, column=1)
+
+        ttk.Separator(frame).pack(fill="x", pady=8)
+
+        # Gemini 설정
+        ttk.Label(frame, text="Gemini 번역", font=(self.font_family, 11, "bold")).pack(anchor="w", **pad)
+        gemini = ttk.Frame(frame)
+        gemini.pack(anchor="w", **pad)
+        ttk.Label(gemini, text="API 키").grid(row=0, column=0, sticky="e", padx=2, pady=2)
+        self.api_key_var = tk.StringVar(value=str(self.config["api_key"]))
+        ttk.Entry(gemini, textvariable=self.api_key_var, width=40, show="*").grid(row=0, column=1, pady=2)
+        ttk.Label(gemini, text="모델").grid(row=1, column=0, sticky="e", padx=2, pady=2)
+        self.model_var = tk.StringVar(value=str(self.config["model"]))
+        ttk.Entry(gemini, textvariable=self.model_var, width=40).grid(row=1, column=1, pady=2)
+        ttk.Button(frame, text="API 키/모델 저장하고 다시 번역",
+                   command=self._save_gemini_settings).pack(anchor="w", **pad)
+        env_note = ("환경변수 GEMINI_API_KEY가 설정되어 있어 그 키를 사용 중이에요."
+                    if os.environ.get("GEMINI_API_KEY", "").strip()
+                    else "키는 이 PC의 설정 파일에만 저장돼요. 환경변수 GEMINI_API_KEY도 쓸 수 있어요.")
+        ttk.Label(frame, text=env_note, wraplength=440).pack(anchor="w", **pad)
+
+        root.bind("<KeyPress>", self._on_key)
+
+    # --------------------------------------------------------------- 오버레이
+    def _build_overlay(self) -> None:
+        overlay = tk.Toplevel(self.root)
+        self.overlay = overlay
+        overlay.overrideredirect(True)          # 제목 표시줄 없음
+        overlay.attributes("-topmost", True)    # 항상 위
+        overlay.configure(bg="black")
+
+        screen_w = overlay.winfo_screenwidth()
+        screen_h = overlay.winfo_screenheight()
+        self.overlay_width = max(480, min(1200, int(screen_w * 0.8)))
+        saved_x = self.config.get("overlay_x")
+        saved_bottom = self.config.get("overlay_bottom")
+        self.overlay_x = int(saved_x) if isinstance(saved_x, int) else (screen_w - self.overlay_width) // 2
+        self.overlay_bottom = int(saved_bottom) if isinstance(saved_bottom, int) else screen_h - 70
+
+        frame = tk.Frame(overlay, bg="black", width=self.overlay_width)
+        self.overlay_frame = frame
+        frame.pack(fill="both", expand=True)
+        frame.pack_propagate(False)  # 너비 고정, 높이는 _place_overlay에서 계산
+        wrap = self.overlay_width - 32
+        self.label_original = tk.Label(frame, bg="black", wraplength=wrap, justify="center",
+                                       text="반디가사 PC")
+        self.label_translation = tk.Label(frame, bg="black", wraplength=wrap, justify="center")
+        self.label_pronunciation = tk.Label(frame, bg="black", wraplength=wrap, justify="center")
+        self.label_original.pack(pady=(8, 0), padx=16)
+        self.label_translation.pack(pady=(2, 0), padx=16)
+        self.label_pronunciation.pack(pady=(2, 8), padx=16)
+
+        for widget in (overlay, frame, self.label_original,
+                       self.label_translation, self.label_pronunciation):
+            widget.bind("<ButtonPress-1>", self._drag_start)
+            widget.bind("<B1-Motion>", self._drag_move)
+        self._drag_offset = (0, 0)
+        overlay.update_idletasks()
+        self._place_overlay()
+
+    def _overlay_height(self) -> int:
+        """라벨 텍스트/폰트 기준 오버레이 높이 (줄바꿈 행 수 추정 포함)."""
+        wrap = self.overlay_width - 32
+        total = 8 + 8  # 위/아래 여백
+        labels = [(self.label_original, 0), (self.label_translation, 2)]
+        if self.show_pron_var.get():
+            labels.append((self.label_pronunciation, 2))
+        for label, pady_top in labels:
+            font = tkfont.Font(font=label.cget("font"))
+            text = label.cget("text") or " "
+            rows = 1
+            for part in text.split("\n"):
+                width = font.measure(part)
+                rows += max(0, (width - 1) // wrap) if width > wrap else 0
+            total += pady_top + rows * font.metrics("linespace")
+        return total
+
+    def _place_overlay(self) -> None:
+        height = self._overlay_height()
+        self.overlay_frame.configure(height=height)
+        screen_w = self.overlay.winfo_screenwidth()
+        screen_h = self.overlay.winfo_screenheight()
+        x = max(0, min(self.overlay_x, screen_w - self.overlay_width))
+        bottom = max(height, min(self.overlay_bottom, screen_h))
+        self.overlay_x, self.overlay_bottom = x, bottom
+        self.overlay.geometry(f"{self.overlay_width}x{height}+{x}+{bottom - height}")
+
+    def _drag_start(self, event) -> None:
+        self._drag_offset = (event.x_root - self.overlay.winfo_x(),
+                             event.y_root - self.overlay.winfo_y())
+
+    def _drag_move(self, event) -> None:
+        if self.click_through_var.get():
+            return
+        self.overlay_x = event.x_root - self._drag_offset[0]
+        top = event.y_root - self._drag_offset[1]
+        self.overlay_bottom = top + self.overlay.winfo_height()
+        self._place_overlay()
+
+    def _set_click_through(self, enabled: bool) -> None:
+        """Windows: WS_EX_TRANSPARENT로 클릭을 아래 창으로 통과시킨다."""
+        if sys.platform != "win32":
+            return
+        try:
+            import ctypes
+            hwnd = self.overlay.winfo_id()
+            user32 = ctypes.windll.user32
+            gwl_exstyle = -20
+            ws_ex_transparent = 0x00000020
+            ws_ex_layered = 0x00080000
+            style = user32.GetWindowLongW(hwnd, gwl_exstyle)
+            if enabled:
+                style |= ws_ex_transparent | ws_ex_layered
+            else:
+                style &= ~ws_ex_transparent
+            user32.SetWindowLongW(hwnd, gwl_exstyle, style)
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------ 설정 반영
+    def _apply_settings(self) -> None:
+        size = int(self.font_size_var.get())
+        self.label_original.configure(
+            font=(self.font_family, size, "bold"),
+            fg=COLOR_PRESETS.get(self.color_vars["color_original"].get(), "#FFFFFF"))
+        self.label_translation.configure(
+            font=(self.font_family, max(11, size - 2)),
+            fg=COLOR_PRESETS.get(self.color_vars["color_translation"].get(), "#F5E28A"))
+        self.label_pronunciation.configure(
+            font=(self.font_family, max(10, size - 6)),
+            fg=COLOR_PRESETS.get(self.color_vars["color_pronunciation"].get(), "#B8D7FF"))
+        if self.show_pron_var.get():
+            if not self.label_pronunciation.winfo_ismapped():
+                self.label_pronunciation.pack(pady=(2, 8), padx=16)
+        else:
+            self.label_pronunciation.pack_forget()
+        try:
+            self.overlay.attributes("-alpha", float(self.alpha_var.get()))
+        except tk.TclError:
+            pass
+        self._set_click_through(bool(self.click_through_var.get()))
+        self.last_line_index = -2
+        self._place_overlay()
+
+    def _collect_config(self) -> None:
+        self.config.update({
+            "show_pron": bool(self.show_pron_var.get()),
+            "click_through": bool(self.click_through_var.get()),
+            "auto_detect": bool(self.auto_detect_var.get()),
+            "font_size": int(self.font_size_var.get()),
+            "alpha": round(float(self.alpha_var.get()), 2),
+            "color_original": self.color_vars["color_original"].get(),
+            "color_translation": self.color_vars["color_translation"].get(),
+            "color_pronunciation": self.color_vars["color_pronunciation"].get(),
+            "sync_offset_ms": int(self.clock.offset_ms),
+            "overlay_x": int(self.overlay_x),
+            "overlay_bottom": int(self.overlay_bottom),
+        })
+
+    def _on_display_setting(self) -> None:
+        self._apply_settings()
+        self._collect_config()
+        self._save_config()
+
+    def _on_overlay_visibility(self) -> None:
+        if self.overlay_visible_var.get():
+            self.overlay.deiconify()
+            self.overlay.attributes("-topmost", True)
+            self._place_overlay()
+        else:
+            self.overlay.withdraw()
+
+    def _on_auto_detect_toggle(self) -> None:
+        self._collect_config()
+        self._save_config()
+        if self.auto_detect_var.get():
+            self.manual_override = False
+            self._poll_detection_once()
+
+    def _save_gemini_settings(self) -> None:
+        self.config["api_key"] = self.api_key_var.get().strip()
+        self.config["model"] = migrate_model(self.model_var.get())
+        self.model_var.set(str(self.config["model"]))
+        self._collect_config()
+        self._save_config()
+        self._set_status("설정을 저장했어요." if self.api_key else
+                         "API 키가 비어 있어 원문만 표시해요.")
+        if self.track is not None:
+            self._reload_lyrics()
+
+    # ------------------------------------------------------------------ 곡/가사
+    def _set_status(self, text: str) -> None:
+        self.status_note = text
+        self.status_var.set(text)
+        self.last_line_index = -2
+
+    def _start_track(self, track: Track, *, manual: bool = False) -> None:
+        self.track = track
+        self.lines = []
+        self.manual_override = manual
+        self.paused_by_source = False
+        self.paused_by_absence = False
+        self.last_seen_at = time.monotonic()
+        self.clock.start(0)
+        label = f"{track.artist} - {track.title}" if track.artist else track.title
+        self.track_var.set(f"♪ {label}  ({track.source})")
+        self._set_status("가사 불러오는 중…")
+        self._load_lyrics_async()
+
+    def _reload_lyrics(self) -> None:
+        if self.track is None:
+            self._set_status("먼저 곡을 감지하거나 수동으로 입력하세요.")
+            return
+        self._set_status("가사 다시 불러오는 중…")
+        self._load_lyrics_async()
+
+    def _load_lyrics_async(self) -> None:
+        assert self.track is not None
+        self.generation += 1
+        generation = self.generation
+        track = self.track
+        api_key = self.api_key
+        model = str(self.config["model"])
+
+        def on_raw_ready(resolved: ResolvedLyrics) -> None:
+            self.result_queue.put((generation, resolved))
+
+        def worker() -> None:
+            try:
+                resolved = load_lyrics(track, api_key, model, self.cache,
+                                       on_raw_ready=on_raw_ready)
+            except Exception as exc:  # 네트워크 등 예상 밖 오류도 UI에 표시
+                resolved = ResolvedLyrics(status_note=f"가사 로딩 실패: {exc}")
+            self.result_queue.put((generation, resolved))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _drain_results(self) -> None:
+        while True:
+            try:
+                generation, resolved = self.result_queue.get_nowait()
+            except queue.Empty:
+                return
+            if generation != self.generation:
+                continue  # 곡이 바뀐 뒤 도착한 옛 결과는 버린다
+            if resolved.lines:
+                self.lines = resolved.lines
+            self._set_status(resolved.status_note)
+
+    # ------------------------------------------------------------------ 감지
+    def _poll_detection(self) -> None:
+        self._poll_detection_once()
+        self.root.after(DETECT_INTERVAL_MS, self._poll_detection)
+
+    def _poll_detection_once(self) -> None:
+        if self.manual_override or not self.auto_detect_var.get():
+            return
+        detection = detect_mod.detect_current()
+        now = time.monotonic()
+
+        if detection is not None and detection.playing and detection.track is not None:
+            if self.track is None or detection.track.key != self.track.key:
+                self._start_track(detection.track)
+            else:
+                self.last_seen_at = now
+                if self.paused_by_source or self.paused_by_absence:
+                    self.paused_by_source = False
+                    self.paused_by_absence = False
+                    self.clock.resume()
+                    self._set_status("재생 재개 감지")
+            return
+
+        if detection is not None and not detection.playing:
+            # Spotify 일시정지 등: 같은 소스의 곡이 재생 중이면 시계를 멈춘다.
+            if (self.track is not None and detection.source == self.track.source
+                    and self.clock.playing):
+                self.clock.pause()
+                self.paused_by_source = True
+                self._set_status("일시정지 감지 (시계 정지)")
+            return
+
+        # 아무 창도 감지되지 않음: YouTube 탭을 닫은 경우 등으로 보고
+        # 일정 시간 뒤 시계를 멈춘다 (다시 나타나면 재개).
+        if (self.track is not None and self.clock.playing
+                and now - self.last_seen_at > ABSENCE_PAUSE_SEC):
+            self.clock.pause()
+            self.paused_by_absence = True
+            self._set_status("재생 창이 사라져 시계를 멈췄어요. Space로 수동 재개할 수 있어요.")
+
+    # ------------------------------------------------------------------ 조작
+    def _toggle_pause(self) -> None:
+        if self.track is None:
+            return
+        self.paused_by_source = False
+        self.paused_by_absence = False
+        if self.clock.playing:
+            self.clock.pause()
+            self._set_status("수동 일시정지")
+        else:
+            self.clock.resume()
+            self.last_seen_at = time.monotonic()
+            self._set_status("수동 재개")
+
+    def _restart(self) -> None:
+        if self.track is None:
+            return
+        self.clock.seek(0)
+        if not self.clock.playing:
+            self.clock.resume()
+        self.last_seen_at = time.monotonic()
+
+    def _seek(self) -> None:
+        position = parse_time_input(self.seek_var.get())
+        if position is None:
+            self._set_status("위치는 '1:23' 형식으로 입력하세요.")
+            return
+        self.clock.seek(position)
+        self.last_seen_at = time.monotonic()
+
+    def _adjust_sync(self, delta_ms: int) -> None:
+        self._set_sync(self.clock.offset_ms + delta_ms)
+
+    def _set_sync(self, offset_ms: int) -> None:
+        self.clock.offset_ms = max(-30_000, min(30_000, offset_ms))
+        self._refresh_sync_label()
+        self._collect_config()
+        self._save_config()
+        self.last_line_index = -2
+
+    def _refresh_sync_label(self) -> None:
+        seconds = self.clock.offset_ms / 1000
+        direction = "가사 앞당김" if seconds > 0 else "가사 늦춤" if seconds < 0 else "보정 없음"
+        self.sync_var.set(f"{seconds:+.1f}초 ({direction})")
+
+    def _start_manual(self) -> None:
+        title = self.manual_title_var.get().strip()
+        artist = self.manual_artist_var.get().strip()
+        if not title:
+            self._set_status("곡 제목을 입력하세요.")
+            return
+        try:
+            duration = int(self.manual_duration_var.get().strip() or 0)
+        except ValueError:
+            duration = 0
+        self._start_track(
+            Track(title=title, artist=artist, duration_sec=max(0, duration), source="manual"),
+            manual=True,
+        )
+
+    def _resume_auto(self) -> None:
+        self.manual_override = False
+        self.auto_detect_var.set(True)
+        self._set_status("자동 감지로 복귀했어요.")
+        self._poll_detection_once()
+
+    def _on_key(self, event) -> None:
+        focus = self.root.focus_get()
+        if focus is not None and focus.winfo_class() in ("Entry", "TEntry", "TCombobox"):
+            return  # 입력 중에는 단축키를 가로채지 않는다
+        key = event.keysym
+        if key == "space":
+            self._toggle_pause()
+        elif key in ("bracketleft",):
+            self._adjust_sync(-500)
+        elif key in ("bracketright",):
+            self._adjust_sync(500)
+        elif key in ("r", "R"):
+            self._restart()
+        elif key in ("p", "P"):
+            self.show_pron_var.set(not self.show_pron_var.get())
+            self._on_display_setting()
+        elif key in ("t", "T"):
+            self.click_through_var.set(not self.click_through_var.get())
+            self._on_display_setting()
+        elif key in ("h", "H"):
+            self.overlay_visible_var.set(not self.overlay_visible_var.get())
+            self._on_overlay_visibility()
+
+    # ------------------------------------------------------------------ 표시 갱신
+    def _tick(self) -> None:
+        self._drain_results()
+        position = self.clock.position_ms()
+        state = "재생 중" if self.clock.playing else "정지"
+        total = f" / {format_ms(self.lines[-1].time_ms)}" if self.lines else ""
+        self.position_var.set(f"{format_ms(position)}{total} · {state}")
+        self.pause_button.configure(
+            text="재개 (Space)" if not self.clock.playing and self.track else "일시정지 (Space)")
+
+        index = find_active_index(self.lines, position) if self.lines else -1
+        if index != self.last_line_index:
+            self.last_line_index = index
+            self._render_line(index)
+        self.root.after(TICK_INTERVAL_MS, self._tick)
+
+    def _render_line(self, index: int) -> None:
+        if self.track is None:
+            self.label_original.configure(text="반디가사 PC")
+            self.label_translation.configure(text=self.status_note)
+            self.label_pronunciation.configure(text="")
+        elif not self.lines:
+            label = (f"♪ {self.track.artist} - {self.track.title}"
+                     if self.track.artist else f"♪ {self.track.title}")
+            self.label_original.configure(text=label)
+            self.label_translation.configure(text=self.status_note)
+            self.label_pronunciation.configure(text="")
+        elif index < 0:
+            label = (f"♪ {self.track.artist} - {self.track.title}"
+                     if self.track.artist else f"♪ {self.track.title}")
+            self.label_original.configure(text=label)
+            self.label_translation.configure(text=self.status_note if "번역 중" in self.status_note else "")
+            self.label_pronunciation.configure(text="")
+        else:
+            line = self.lines[index]
+            self.label_original.configure(text=line.text)
+            # 번역이 원문과 같으면(한국어 곡) 중복 표시하지 않는다.
+            self.label_translation.configure(text="" if line.ko == line.text else line.ko)
+            self.label_pronunciation.configure(text=line.pron)
+        self._place_overlay()
+
+    def _on_close(self) -> None:
+        self._collect_config()
+        self._save_config()
+        self.root.destroy()
+
+
+def main(argv: list[str]) -> int:
+    if "--self-check" in argv:
+        print(f"platform={sys.platform}")
+        print(f"auto-detect available={detect_mod.detection_available()}")
+        print(f"data dir={default_data_dir()}")
+        print(f"gemini key from env={'yes' if os.environ.get('GEMINI_API_KEY') else 'no'}")
+        return 0
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        print(f"GUI를 열 수 없어요 (디스플레이 필요): {exc}", file=sys.stderr)
+        return 1
+    BandiPC(root)
+    root.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
