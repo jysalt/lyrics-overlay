@@ -414,30 +414,38 @@ def fetch_synced_lrc(title: str, artist: str, duration_sec: int = 0) -> str | No
 # Gemini 번역
 # --------------------------------------------------------------------------
 
-def build_gemini_payload(lines: list[LyricLine], title: str, artist: str) -> dict:
+def build_gemini_payload(lines: list[LyricLine], title: str, artist: str,
+                         need_pron: bool = True) -> dict:
     input_array = [{"id": line.id, "text": line.text} for line in lines]
-    prompt = "\n".join([
+    prompt_lines = [
         "You are translating synchronized song lyrics into natural Korean subtitle lines.",
         f"Song: {title} / Artist: {artist}",
         TONE_HINT,
         "Keep each line concise so it fits cleanly on one subtitle line.",
-        "Also provide natural Hangul pronunciation transcription in 'pron' for "
-        "non-Korean lyrics (empty string if already Korean). "
+    ]
+    properties = {"id": {"type": "INTEGER"}, "ko": {"type": "STRING"}}
+    required = ["id", "ko"]
+    if need_pron:
+        # 발음을 표시하지 않는 설정이면 생성 자체를 빼 출력 토큰을 절반으로
+        # 줄인다. (번역 체감 속도의 큰 부분은 출력 생성 시간이다.)
+        prompt_lines.append(
+            "Also provide natural Hangul pronunciation transcription in 'pron' for "
+            "non-Korean lyrics (empty string if already Korean).")
+        properties["pron"] = {"type": "STRING"}
+        required.append("pron")
+    prompt_lines += [
         "If a line is already Korean, set 'ko' to the original line.",
         "Preserve every item id exactly.",
         "Input JSON:",
         json.dumps(input_array, ensure_ascii=False),
-    ])
+    ]
+    prompt = "\n".join(prompt_lines)
     schema = {
         "type": "ARRAY",
         "items": {
             "type": "OBJECT",
-            "properties": {
-                "id": {"type": "INTEGER"},
-                "ko": {"type": "STRING"},
-                "pron": {"type": "STRING"},
-            },
-            "required": ["id", "ko", "pron"],
+            "properties": properties,
+            "required": required,
         },
     }
     return {
@@ -473,49 +481,92 @@ def parse_gemini_response(root) -> dict[int, tuple[str, str]]:
     return by_id
 
 
-def _call_gemini_once(lines, title, artist, api_key, model) -> dict[int, tuple[str, str]]:
+def _call_gemini_once(lines, title, artist, api_key, model,
+                      need_pron: bool = True) -> dict[int, tuple[str, str]]:
     url = (
         "https://generativelanguage.googleapis.com/v1beta/models/"
         f"{urllib.parse.quote(model, safe='')}:generateContent"
     )
     root = _http_post_json(
         url,
-        build_gemini_payload(lines, title, artist),
+        build_gemini_payload(lines, title, artist, need_pron=need_pron),
         headers={"x-goog-api-key": api_key},
+        # 청크를 작게 나눴으므로 한 호출이 이보다 오래 걸리면 예비 모델로
+        # 넘어가는 편이 낫다. (예전 60초는 멈춘 호출 하나가 전체를 잡았다.)
+        timeout=30.0,
     )
     return parse_gemini_response(root) if root is not None else {}
 
 
-_CHUNK_SIZE = 80  # 긴 곡은 나눠 호출해 한 번의 실패로 전체가 날아가지 않게 한다.
+# 청크를 작게 나눠 병렬 호출하고, 끝난 청크부터 바로 보여준다.
+# 예전에는 80줄 한 번에 순차 호출해 곡 전체 번역이 끝나야 화면에 나왔다.
+_CHUNK_SIZE = 40
+_TRANSLATE_WORKERS = 3
 
 
-def translate_lines(lines, title, artist, api_key, preferred_model) -> list[LyricLine] | None:
-    """번역된 새 리스트 반환. 전부 실패하면 None, 일부만 되면 부분 번역 리스트."""
+def translate_lines(lines, title, artist, api_key, preferred_model,
+                    need_pron: bool = True, on_progress=None) -> list[LyricLine] | None:
+    """번역된 새 리스트 반환. 전부 실패하면 None, 일부만 되면 부분 번역 리스트.
+
+    반복되는 후렴 줄은 한 번만 번역해 같은 텍스트에 나눠 쓴다.
+    on_progress가 있으면 청크가 끝날 때마다 그때까지 번역된 리스트를
+    넘긴다 (전체가 끝나기 전에 앞부분부터 표시할 수 있게).
+    """
     candidates = [migrate_model(preferred_model)]
     for model in FALLBACK_MODELS:
         if model not in candidates:
             candidates.append(model)
 
-    merged: dict[int, tuple[str, str]] = {}
-    for start in range(0, len(lines), _CHUNK_SIZE):
-        chunk = lines[start:start + _CHUNK_SIZE]
-        chunk_result: dict[int, tuple[str, str]] = {}
+    # 같은 텍스트는 대표 줄 하나로만 보낸다 (후렴 반복이 많은 곡일수록 절약).
+    unique: list[LyricLine] = []
+    seen_texts: set[str] = set()
+    for line in lines:
+        if line.text not in seen_texts:
+            seen_texts.add(line.text)
+            unique.append(line)
+    text_by_id = {line.id: line.text for line in unique}
+
+    def build_result(merged_by_text: dict[str, tuple[str, str]]) -> list[LyricLine]:
+        return [
+            LyricLine(
+                id=line.id, time_ms=line.time_ms, text=line.text,
+                ko=merged_by_text.get(line.text, ("", ""))[0],
+                pron=merged_by_text.get(line.text, ("", ""))[1],
+            )
+            for line in lines
+        ]
+
+    def translate_chunk(chunk) -> dict[str, tuple[str, str]]:
         for model in candidates:
-            chunk_result = _call_gemini_once(chunk, title, artist, api_key, model)
-            if chunk_result:
-                break
-        merged.update(chunk_result)
+            result = _call_gemini_once(chunk, title, artist, api_key, model,
+                                       need_pron=need_pron)
+            if result:
+                return {text_by_id[line_id]: value
+                        for line_id, value in result.items()
+                        if line_id in text_by_id}
+        return {}
+
+    chunks = [unique[start:start + _CHUNK_SIZE]
+              for start in range(0, len(unique), _CHUNK_SIZE)]
+    merged: dict[str, tuple[str, str]] = {}
+    if len(chunks) <= 1:
+        for chunk in chunks:
+            merged.update(translate_chunk(chunk))
+    else:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        with ThreadPoolExecutor(max_workers=_TRANSLATE_WORKERS) as pool:
+            futures = [pool.submit(translate_chunk, chunk) for chunk in chunks]
+            for future in as_completed(futures):
+                try:
+                    merged.update(future.result())
+                except Exception:
+                    continue  # 청크 하나의 실패로 전체 번역을 버리지 않는다
+                if on_progress is not None and merged:
+                    on_progress(build_result(merged))
 
     if not merged:
         return None
-    return [
-        LyricLine(
-            id=line.id, time_ms=line.time_ms, text=line.text,
-            ko=merged.get(line.id, ("", ""))[0],
-            pron=merged.get(line.id, ("", ""))[1],
-        )
-        for line in lines
-    ]
+    return build_result(merged)
 
 
 # --------------------------------------------------------------------------
@@ -530,16 +581,36 @@ class LyricsCache:
     def __init__(self, cache_dir: Path | None = None):
         self.cache_dir = cache_dir or (default_data_dir() / "cache")
 
-    def _key(self, title, artist, duration_sec, has_key, model) -> str:
+    def _key(self, title, artist, duration_sec, has_key, model,
+             need_pron: bool = True) -> str:
         # v2: LRCLIB 후보 검증 전에 잘못 매칭돼 저장된 캐시를 무효화한다.
+        # 발음 없이 번역한 캐시를 발음 표시 설정에서 재사용하면 발음이
+        # 비어 보이므로, 발음 포함 여부를 키에 넣는다.
+        pron_part = "pron" if need_pron else "nopron"
+        raw = f"v2|{title}|{artist}|{duration_sec}|auto|{has_key}|{model}|{pron_part}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+    def _legacy_key(self, title, artist, duration_sec, has_key, model) -> str:
+        # 발음 구분이 없던 시절의 캐시 (항상 발음 포함이라 그대로 쓸 수 있다).
         raw = f"v2|{title}|{artist}|{duration_sec}|auto|{has_key}|{model}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
-    def read(self, title, artist, duration_sec, has_key, model) -> list[LyricLine] | None:
-        path = self.cache_dir / f"{self._key(title, artist, duration_sec, has_key, model)}.json"
-        try:
-            arr = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, ValueError):
+    def read(self, title, artist, duration_sec, has_key, model,
+             need_pron: bool = True) -> list[LyricLine] | None:
+        keys = [self._key(title, artist, duration_sec, has_key, model, need_pron)]
+        if not need_pron:
+            # 발음 포함 캐시는 발음 없이도 쓸 수 있고, 옛 캐시도 마찬가지다.
+            keys.append(self._key(title, artist, duration_sec, has_key, model, True))
+            keys.append(self._legacy_key(title, artist, duration_sec, has_key, model))
+        arr = None
+        for key in keys:
+            try:
+                arr = json.loads((self.cache_dir / f"{key}.json")
+                                 .read_text(encoding="utf-8"))
+                break
+            except (OSError, json.JSONDecodeError, ValueError):
+                continue
+        if arr is None:
             return None
         if not isinstance(arr, list) or not arr:
             return None
@@ -556,24 +627,27 @@ class LyricsCache:
             ))
         return lines or None
 
-    def write(self, title, artist, duration_sec, has_key, model, lines) -> None:
+    def write(self, title, artist, duration_sec, has_key, model, lines,
+              need_pron: bool = True) -> None:
         try:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
             arr = [
                 {"id": l.id, "t": l.time_ms, "text": l.text, "ko": l.ko, "pron": l.pron}
                 for l in lines
             ]
-            path = self.cache_dir / f"{self._key(title, artist, duration_sec, has_key, model)}.json"
+            path = self.cache_dir / f"{self._key(title, artist, duration_sec, has_key, model, need_pron)}.json"
             path.write_text(json.dumps(arr, ensure_ascii=False), encoding="utf-8")
         except OSError:
             pass
 
 
 def load_lyrics(track: Track, api_key: str, model: str,
-                cache: LyricsCache, on_raw_ready=None) -> ResolvedLyrics:
+                cache: LyricsCache, on_raw_ready=None,
+                need_pron: bool = True) -> ResolvedLyrics:
     """Android loadLyricsProgressive와 같은 2단계 로딩.
 
     캐시 -> LRCLIB 원문 먼저 on_raw_ready로 전달 -> Gemini 번역 후 최종 반환.
+    번역 청크가 끝날 때마다 on_raw_ready로 중간 결과도 전달한다.
     부분 번역은 캐시하지 않아 다음 재생 때 재시도한다.
     """
     title = clean_track_title(track.title)
@@ -581,7 +655,8 @@ def load_lyrics(track: Track, api_key: str, model: str,
     model = migrate_model(model)
     can_translate = bool((api_key or "").strip())
 
-    cached = cache.read(title, artist, track.duration_sec, can_translate, model)
+    cached = cache.read(title, artist, track.duration_sec, can_translate, model,
+                        need_pron=need_pron)
     if cached:
         return ResolvedLyrics(lines=cached, status_note="캐시")
 
@@ -602,14 +677,25 @@ def load_lyrics(track: Track, api_key: str, model: str,
 
     final_lines = base_lines
     if can_translate:
-        translated = translate_lines(base_lines, title, artist, api_key.strip(), model)
+        def on_progress(partial_lines) -> None:
+            if on_raw_ready is not None:
+                on_raw_ready(ResolvedLyrics(
+                    lines=partial_lines,
+                    status_note="번역 중… (끝난 부분부터 표시 중)",
+                    translation_pending=True,
+                ))
+
+        translated = translate_lines(base_lines, title, artist, api_key.strip(),
+                                     model, need_pron=need_pron,
+                                     on_progress=on_progress)
         if translated is not None:
             final_lines = translated
 
     fully = bool(final_lines) and all(l.ko for l in final_lines)
     partly = any(l.ko for l in final_lines)
     if fully or not can_translate:
-        cache.write(title, artist, track.duration_sec, can_translate, model, final_lines)
+        cache.write(title, artist, track.duration_sec, can_translate, model,
+                    final_lines, need_pron=need_pron)
 
     if not can_translate:
         note = "원문 (Gemini API 키 미설정)"

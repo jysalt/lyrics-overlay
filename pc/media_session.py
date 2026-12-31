@@ -208,8 +208,10 @@ def parse_session_json(text: str) -> MediaSession | None:
 FIRST_READ_TIMEOUT_SEC = 15.0
 DEFAULT_READ_TIMEOUT_SEC = 5.0
 # 조회가 계속 실패하면 프로세스를 매 폴링마다 새로 띄우지 않고 쉰다.
-BACKOFF_BASE_SEC = 2.0
-BACKOFF_MAX_SEC = 30.0
+# 단, 백오프가 길면 그 동안 재생 위치 동기화가 끊겨 싱크가 어긋난 채
+# 남으므로 상한을 짧게 둔다.
+BACKOFF_BASE_SEC = 1.0
+BACKOFF_MAX_SEC = 10.0
 
 
 def backoff_delay_sec(consecutive_failures: int) -> float:

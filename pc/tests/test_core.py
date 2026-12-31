@@ -374,6 +374,57 @@ class GeminiTest(unittest.TestCase):
         self.assertEqual(core.parse_gemini_response(None), {})
         self.assertEqual(core.parse_gemini_response({"candidates": []}), {})
 
+    def test_payload_without_pron_when_not_shown(self):
+        lines = [core.LyricLine(id=0, time_ms=0, text="hello")]
+        payload = core.build_gemini_payload(lines, "Song", "Artist",
+                                            need_pron=False)
+        props = payload["generationConfig"]["responseSchema"]["items"]["properties"]
+        self.assertEqual(set(props), {"id", "ko"})
+        prompt = payload["contents"][0]["parts"][0]["text"]
+        self.assertNotIn("pronunciation", prompt)
+
+    def test_translate_dedupes_repeated_lines_and_reports_progress(self):
+        # 고유 줄 50개(청크 2개) + 후렴 반복 10줄: 반복은 다시 보내지 않고,
+        # 청크가 끝날 때마다 중간 결과가 보고돼야 한다.
+        lines = [core.LyricLine(id=i, time_ms=i * 1000, text=f"line {i}")
+                 for i in range(50)]
+        lines += [core.LyricLine(id=50 + i, time_ms=60_000 + i,
+                                 text="line 0") for i in range(10)]
+        sent = []
+        progress = []
+
+        def fake_call(chunk, title, artist, api_key, model, need_pron=True):
+            sent.extend(line.text for line in chunk)
+            return {line.id: (f"번역:{line.text}", "") for line in chunk}
+
+        with mock.patch.object(core, "_call_gemini_once", fake_call):
+            result = core.translate_lines(
+                lines, "Song", "Artist", "KEY", "", need_pron=False,
+                on_progress=lambda partial: progress.append(partial))
+        self.assertEqual(len(sent), 50)  # 반복 줄은 한 번만 전송
+        self.assertEqual(len(set(sent)), 50)
+        self.assertTrue(all(line.ko for line in result))
+        self.assertEqual(result[55].ko, "번역:line 0")
+        self.assertGreaterEqual(len(progress), 1)
+        self.assertTrue(any(line.ko for line in progress[0]))
+
+    def test_cache_pron_separation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = core.LyricsCache(Path(tmp))
+            lines = [core.LyricLine(id=0, time_ms=0, text="hello", ko="안녕")]
+            cache.write("Song", "Artist", 200, True, "model", lines,
+                        need_pron=False)
+            # 발음 없이 번역한 캐시는 발음 표시 설정에서 재사용하면 안 된다.
+            self.assertIsNone(cache.read("Song", "Artist", 200, True, "model",
+                                         need_pron=True))
+            self.assertIsNotNone(cache.read("Song", "Artist", 200, True,
+                                            "model", need_pron=False))
+            # 발음 포함 캐시는 발음 없이도 쓸 수 있다.
+            cache.write("Song2", "Artist", 200, True, "model", lines,
+                        need_pron=True)
+            self.assertIsNotNone(cache.read("Song2", "Artist", 200, True,
+                                            "model", need_pron=False))
+
 
 class LoadLyricsTest(unittest.TestCase):
     def test_no_key_original_only_and_cache(self):
@@ -557,6 +608,40 @@ class InitialSyncTest(unittest.TestCase):
         # seek 반영 지연을 줄이려고 폴링 간격은 1초 이하로 유지한다.
         self.assertLessEqual(bandi_pc.MEDIA_POLL_SEC, 1.0)
 
+    def test_same_track_swapped_artist_title(self):
+        # 창 제목 '곡 - 아티스트'는 아티스트/곡이 뒤집혀 파싱될 수 있다.
+        # GSMTC의 정확한 곡/아티스트와 같은 곡으로 인정하지 않으면 두
+        # 감지 경로가 번갈아 재시작해 번역이 안 끝나고 싱크가 리셋된다.
+        import bandi_pc
+        gsmtc = core.Track(title="Peace Sign", artist="Kenshi Yonezu",
+                           source="media_session")
+        window = core.Track(title="Kenshi Yonezu", artist="Peace Sign",
+                            source="youtube_music")
+        self.assertTrue(bandi_pc.same_track(gsmtc, window))
+        self.assertTrue(bandi_pc.same_track(window, gsmtc))
+        # 구두점/공백 차이도 같은 곡
+        punct = core.Track(title="Peace Sign!", artist="Kenshi  Yonezu",
+                           source="youtube_music")
+        self.assertTrue(bandi_pc.same_track(gsmtc, punct))
+        # 다른 곡은 여전히 다르다
+        other = core.Track(title="Lemon", artist="Kenshi Yonezu",
+                           source="youtube_music")
+        self.assertFalse(bandi_pc.same_track(gsmtc, other))
+
+    def test_window_title_does_not_restart_gsmtc_track(self):
+        import bandi_pc
+        # GSMTC가 재생을 최근 확인한 곡은 창 제목 판정으로 재시작 금지
+        self.assertFalse(bandi_pc.window_detection_should_start(
+            "media_session", gsmtc_playing_fresh=True, is_same=False))
+        # GSMTC 신호가 식으면 창 제목이 다시 주도한다
+        self.assertTrue(bandi_pc.window_detection_should_start(
+            "media_session", gsmtc_playing_fresh=False, is_same=False))
+        # 창 제목으로 시작한 곡은 다른 곡 감지 시 정상 교체
+        self.assertTrue(bandi_pc.window_detection_should_start(
+            "youtube_music", gsmtc_playing_fresh=True, is_same=False))
+        self.assertFalse(bandi_pc.window_detection_should_start(
+            "youtube_music", gsmtc_playing_fresh=False, is_same=True))
+
 
 class MediaSessionReaderTest(unittest.TestCase):
     def test_reader_safe_off_windows_and_close_idempotent(self):
@@ -589,9 +674,9 @@ class MediaSessionHardeningTest(unittest.TestCase):
     def test_backoff_delay_grows_and_caps(self):
         import media_session
         self.assertEqual(media_session.backoff_delay_sec(0), 0.0)
-        self.assertEqual(media_session.backoff_delay_sec(1), 2.0)
-        self.assertEqual(media_session.backoff_delay_sec(2), 4.0)
-        self.assertEqual(media_session.backoff_delay_sec(3), 8.0)
+        self.assertEqual(media_session.backoff_delay_sec(1), 1.0)
+        self.assertEqual(media_session.backoff_delay_sec(2), 2.0)
+        self.assertEqual(media_session.backoff_delay_sec(3), 4.0)
         self.assertEqual(media_session.backoff_delay_sec(99),
                          media_session.BACKOFF_MAX_SEC)
         self.assertGreater(media_session.FIRST_READ_TIMEOUT_SEC,
@@ -830,6 +915,29 @@ class AllSessionsTest(unittest.TestCase):
         self.assertFalse(bandi_pc.playing_signal_fresh(
             100.0, 100.0 + bandi_pc.PLAYING_SIGNAL_FRESH_SEC + 1))
         self.assertFalse(bandi_pc.playing_signal_fresh(0.0, 100.0))
+
+    def test_gsmtc_absent_freezes_clock_before_hide_grace(self):
+        # 노래를 멈춰 세션이 사라지면 숨김 유예(10초)를 기다리지 말고
+        # 시계부터 멈춰야 자막이 계속 진행되지 않는다.
+        import bandi_pc
+        # 처음 사라진 순간부터 freeze, 유예가 지나면 hide
+        self.assertEqual(
+            bandi_pc.gsmtc_absent_action(True, None, False), "freeze")
+        self.assertEqual(
+            bandi_pc.gsmtc_absent_action(True, 1.0, False), "freeze")
+        self.assertEqual(
+            bandi_pc.gsmtc_absent_action(
+                True, bandi_pc.GSMTC_ABSENT_GRACE_SEC, False), "hide")
+        # GSMTC로 본 적 없는 곡(창 제목 폴백)은 판단하지 않는다
+        self.assertEqual(
+            bandi_pc.gsmtc_absent_action(False, 999.0, False), "ignore")
+        # 제목이 재생 증거가 되는 소스가 최근 재생을 확인했으면 건드리지 않는다
+        self.assertEqual(
+            bandi_pc.gsmtc_absent_action(True, 999.0, True), "ignore")
+        # 브라우저 제목은 멈춰도 그대로라 재생 증거가 아니다.
+        # (증거로 갱신하면 탭 제목이 남아 있는 한 숨김이 영원히 막힌다)
+        self.assertFalse(bandi_pc.title_resume_allowed("youtube_music"))
+        self.assertFalse(bandi_pc.title_resume_allowed("youtube"))
 
     def test_media_diagnosis(self):
         import bandi_pc

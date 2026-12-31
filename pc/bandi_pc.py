@@ -77,7 +77,8 @@ DETECT_INTERVAL_MS = 1200  # 창 제목 감지(백업 경로). 위치 싱크는 
 MEDIA_POLL_SEC = 0.5
 # GSMTC 실제 위치와 시계가 이만큼 벌어지면 교정한다. 예전 1.5초 기준은
 # 감지 지연(최대 1.2초)으로 생긴 초기 오차를 그대로 남겨 곡 내내 틀어졌다.
-MEDIA_DRIFT_THRESHOLD_MS = 600
+# 0.5초 폴링이라 300ms 기준으로 좁혀도 위치 지터로 흔들리지 않는다.
+MEDIA_DRIFT_THRESHOLD_MS = 300
 TICK_INTERVAL_MS = 100  # 줄 전환 표시 지연을 줄인다 (값 바뀔 때만 갱신하므로 가볍다)
 ABSENCE_PAUSE_SEC = 4.0  # 전용 플레이어 창이 사라진 지 이만큼 지나면 시계 정지+가사 숨김
 # 브라우저 소스는 다른 탭/창을 보면 재생 중이어도 창 제목에서 곡이 사라진다.
@@ -308,6 +309,25 @@ def playing_signal_fresh(last_playing_at: float, now: float) -> bool:
     return last_playing_at > 0 and now - last_playing_at <= PLAYING_SIGNAL_FRESH_SEC
 
 
+def gsmtc_absent_action(seen_for_track: bool, absent_sec: float | None,
+                        title_signal_fresh: bool) -> str:
+    """현재 곡 GSMTC 세션이 없을 때 할 일: "ignore" / "freeze" / "hide".
+
+    세션이 사라졌거나 일시정지 세션만 남았으면, 숨김 유예가 끝날 때까지
+    기다리지 말고 시계부터 멈춘다. 안 그러면 노래를 멈춰도 유예 시간
+    내내 자막이 계속 진행된다. 재생이 다시 확인되면 GSMTC 위치로
+    교정하며 재개하므로, 세션이 일시적으로 빠진 경우에도 싱크는 복구된다.
+    창 제목이 재생 증거가 되는 소스(Spotify 등)가 최근 재생을 확인했으면
+    신호가 엇갈리는 상태라 건드리지 않는다. 브라우저 제목은 멈춰도
+    그대로라 이 증거로 쓰지 않는다(title_resume_allowed 참고).
+    """
+    if not seen_for_track or title_signal_fresh:
+        return "ignore"
+    if absent_sec is not None and absent_sec >= GSMTC_ABSENT_GRACE_SEC:
+        return "hide"
+    return "freeze"
+
+
 def media_diagnosis(sessions) -> str:
     """GSMTC 조회 결과 진단 한 줄. (순수 함수)
 
@@ -328,14 +348,48 @@ def media_diagnosis(sessions) -> str:
             f"(예: {sessions[0].title})")
 
 
+def _norm_track_part(text: str) -> str:
+    """곡/아티스트 비교용 정규화: 대소문자·공백·구두점 차이를 없앤다."""
+    return "".join(ch for ch in (text or "").casefold() if ch.isalnum())
+
+
 def same_track(a: Track | None, b: Track | None) -> bool:
-    """소스가 달라도 같은 곡인지 (GSMTC vs 창 제목 감지 충돌 방지)."""
+    """소스가 달라도 같은 곡인지 (GSMTC vs 창 제목 감지 충돌 방지).
+
+    창 제목 파싱은 '곡 - 아티스트' 형태에서 아티스트/곡이 뒤집힐 수 있고,
+    GSMTC는 정확한 곡/아티스트를 따로 준다. 뒤집힌 경우를 같은 곡으로
+    인정하지 않으면 두 감지 경로가 번갈아 곡을 재시작해, 번역이 계속
+    처음부터 다시 돌고 시계가 리셋돼 싱크가 다른 구간을 가리킨다.
+    """
     if a is None or b is None:
         return False
-    if a.title.strip().lower() != b.title.strip().lower():
+    at, bt = _norm_track_part(a.title), _norm_track_part(b.title)
+    aa, ba = _norm_track_part(a.artist), _norm_track_part(b.artist)
+    if not at or not bt:
         return False
-    aa, bb = a.artist.strip().lower(), b.artist.strip().lower()
-    return not aa or not bb or aa == bb or aa in bb or bb in aa
+    if at == bt:
+        return not aa or not ba or aa == ba or aa in ba or ba in aa
+    # 아티스트/곡이 뒤집혀 파싱된 경우
+    if aa and ba and at == ba and aa == bt:
+        return True
+    # 한쪽은 곡만, 다른 쪽은 '아티스트+곡'이 제목에 붙은 경우 등
+    return bool(aa and ba and at + aa == bt + ba)
+
+
+def window_detection_should_start(current_source: str | None,
+                                  gsmtc_playing_fresh: bool,
+                                  is_same: bool) -> bool:
+    """창 제목 감지가 곡을 새로 시작해도 되는지. (순수 함수)
+
+    GSMTC가 지금 곡의 재생을 최근 확인했으면 창 제목의 다른 곡 판정으로
+    재시작하지 않는다. 실제 곡 변경은 GSMTC가 0.5초 폴링으로 먼저 잡고,
+    GSMTC가 죽으면 신선도가 만료돼 창 제목이 다시 주도권을 갖는다.
+    """
+    if is_same:
+        return False
+    if current_source == "media_session" and gsmtc_playing_fresh:
+        return False
+    return True
 
 
 class BandiPC:
@@ -352,6 +406,7 @@ class BandiPC:
         self.clock = TrackClock()
         self.clock.offset_ms = int(self.config["sync_offset_ms"])
         self.generation = 0
+        self._pron_attempted_key = ""  # 발음 재번역을 곡당 한 번만 시도
         self.manual_override = False
         # 창 제목 감지로 시작해 실제 위치를 아직 모르는 상태인지.
         # 첫 GSMTC 세션이 오면 무조건 그 위치로 맞춘다.
@@ -895,6 +950,14 @@ class BandiPC:
         self._apply_settings()
         self._collect_config()
         self._save_config()
+        # 발음을 켰는데 현재 가사에 발음이 없으면(발음 없이 번역한 경우)
+        # 한 번만 다시 불러 발음 포함으로 번역한다.
+        if (self.config.get("show_pron") and self.track is not None
+                and self.lines and any(l.ko for l in self.lines)
+                and not any(l.pron for l in self.lines)
+                and self._pron_attempted_key != self.track.key):
+            self._pron_attempted_key = self.track.key
+            self._reload_lyrics()
 
     def _on_font_size_changed(self) -> None:
         self.config["font_size_touched"] = True
@@ -1001,7 +1064,10 @@ class BandiPC:
         self.last_seen_at = time.monotonic()
         if playing and from_gsmtc:
             self._last_gsmtc_playing_at = self.last_seen_at
-        elif playing and not manual:
+        elif playing and not manual and title_resume_allowed(track.source):
+            # 브라우저 제목은 일시정지해도 그대로라 재생 증거가 못 된다.
+            # 증거로 기록하면 GSMTC 세션이 사라져도 "제목이 재생을
+            # 확인했다"며 숨김이 영원히 막혀 자막이 계속 진행된다.
             self._last_title_playing_at = self.last_seen_at
         self.clock.start(position_ms)
         if not playing:
@@ -1038,6 +1104,8 @@ class BandiPC:
         track = self.track
         api_key = self.api_key
         model = str(self.config["model"])
+        # 발음을 표시하지 않으면 생성도 하지 않는다 (출력 절반, 번역 빠름).
+        need_pron = bool(self.config.get("show_pron"))
 
         def on_raw_ready(resolved: ResolvedLyrics) -> None:
             self.result_queue.put((generation, resolved))
@@ -1045,7 +1113,8 @@ class BandiPC:
         def worker() -> None:
             try:
                 resolved = load_lyrics(track, api_key, model, self.cache,
-                                       on_raw_ready=on_raw_ready)
+                                       on_raw_ready=on_raw_ready,
+                                       need_pron=need_pron)
             except Exception as exc:  # 네트워크 등 예상 밖 오류도 UI에 표시
                 resolved = ResolvedLyrics(status_note=f"가사 로딩 실패: {exc}")
             self.result_queue.put((generation, resolved))
@@ -1107,15 +1176,32 @@ class BandiPC:
             # (탭/앱을 닫거나 재생을 멈춤) 유예 뒤 가사를 숨긴다.
             # 본 적 없으면 창 제목 폴백 중이라 판단하지 않는다.
             # 단, 창 제목이 최근 재생 중을 확인했으면 신호가 엇갈리는
-            # 상태이므로 세션 부재만으로 숨기지 않는다.
-            if (self.track is not None and self._gsmtc_seen_for_track
-                    and not playing_signal_fresh(self._last_title_playing_at, now)):
-                if self._gsmtc_absent_since is None:
-                    self._gsmtc_absent_since = now
-                elif (now - self._gsmtc_absent_since >= GSMTC_ABSENT_GRACE_SEC
-                        and (self.clock.playing or self.song_detected)):
-                    self._last_gsmtc_pause_at = now
-                    self._pause_and_hide("재생이 멈춰 가사를 숨겼어요.")
+            # 상태이므로 세션 부재만으로 숨기지 않는다. (브라우저 제목은
+            # 멈춰도 그대로라 재생 증거로 기록하지 않으므로 여기 걸리지
+            # 않는다. 안 그러면 탭 제목이 남아 있는 한 영원히 안 숨겨진다.)
+            # 숨김 유예 동안에도 시계는 바로 멈춘다. 노래를 멈췄는데
+            # 유예 시간 내내 자막이 진행되면 안 되고, 세션이 일시적으로
+            # 빠진 경우라면 재생 재확인 때 GSMTC 위치로 교정해 재개한다.
+            if self.track is not None:
+                absent_sec = (None if self._gsmtc_absent_since is None
+                              else now - self._gsmtc_absent_since)
+                title_fresh = playing_signal_fresh(
+                    self._last_title_playing_at, now)
+                action = gsmtc_absent_action(
+                    self._gsmtc_seen_for_track, absent_sec, title_fresh)
+                if action == "ignore" and title_fresh:
+                    # 제목이 재생을 확인하는 동안은 부재 시간을 쌓지 않는다.
+                    self._gsmtc_absent_since = None
+                if action != "ignore":
+                    if self._gsmtc_absent_since is None:
+                        self._gsmtc_absent_since = now
+                    if action == "hide":
+                        if self.clock.playing or self.song_detected:
+                            self._last_gsmtc_pause_at = now
+                            self._pause_and_hide("재생이 멈춰 가사를 숨겼어요.")
+                    elif self.clock.playing:
+                        self.clock.pause()
+                        self.paused_by_absence = True
             return
         track = session_track(session)
         if not track.title:
@@ -1194,11 +1280,19 @@ class BandiPC:
         now = time.monotonic()
 
         if detection is not None and detection.playing and detection.track is not None:
-            if not same_track(self.track, detection.track):
+            is_same = same_track(self.track, detection.track)
+            if window_detection_should_start(
+                    self.track.source if self.track is not None else None,
+                    playing_signal_fresh(self._last_gsmtc_playing_at, now),
+                    is_same):
                 self._start_track(detection.track)
             else:
                 self.last_seen_at = now
-                self._last_title_playing_at = now
+                if title_resume_allowed(detection.source):
+                    # 브라우저 제목은 멈춰도 그대로라 재생 증거가 못 된다.
+                    # 매 폴링 증거로 갱신하면 GSMTC 세션이 사라져도
+                    # 숨김이 영원히 막혀 노래를 멈춰도 자막이 진행된다.
+                    self._last_title_playing_at = now
                 if self.paused_by_source or self.paused_by_absence:
                     # 멈춘 뒤 재개 판단: YouTube Music 제목은 멈춰도 그대로라
                     # 제목만으로는 재개하지 않는다 (노래를 멈춰도 가사가
