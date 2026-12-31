@@ -56,6 +56,9 @@ DEFAULT_CONFIG = {
     "show_pron": False,
     "click_through": False,
     "auto_detect": True,
+    # 일반 YouTube 영상까지 감지할지. 기본은 끔 (노래 감상용이 아닌
+    # 영상까지 가사를 찾으려 들 수 있어 사용자가 켠 경우에만).
+    "detect_youtube": False,
     "font_size": 16,
     "font_size_touched": False,
     "alpha": 0.85,
@@ -255,9 +258,30 @@ def title_resume_allowed(source: str) -> bool:
 
     YouTube Music 탭 제목은 일시정지/정지해도 곡 제목 그대로라 재생 중이라는
     증거가 못 된다. 이걸로 재개하면 노래를 멈춰도 가사가 계속 나온다.
-    Spotify처럼 일시정지 시 제목이 바뀌는 소스만 제목을 증거로 쓴다.
+    일반 YouTube도 마찬가지다. Spotify처럼 일시정지 시 제목이 바뀌는
+    소스만 제목을 증거로 쓴다.
     """
-    return source != "youtube_music"
+    return source not in ("youtube_music", "youtube")
+
+
+def media_diagnosis(sessions) -> str:
+    """GSMTC 조회 결과 진단 한 줄. (순수 함수)
+
+    sessions가 None이면 조회 자체가 실패한 것이라, 창 제목 감지로만
+    동작 중이라는 뜻이다. 이 경우 일반 YouTube처럼 창 제목 규칙에서
+    제외된 소스는 재생 중이어도 감지가 안 되므로, 그 사실을 드러낸다.
+    """
+    if sessions is None:
+        return ("미디어 세션(GSMTC) 조회 실패 — 창 제목 감지로만 동작 중이에요. "
+                "이 상태에서는 일반 YouTube 영상이 감지되지 않아요")
+    if not sessions:
+        return "미디어 세션 없음 — 재생 중인 앱이 세션을 등록하지 않았어요"
+    playing = [s for s in sessions if s.playing]
+    if playing:
+        first = playing[0]
+        return f"미디어 세션 감지: 재생 중 {len(playing)}개 — {first.title}"
+    return (f"미디어 세션 {len(sessions)}개 있지만 재생 중인 게 없어요 "
+            f"(예: {sessions[0].title})")
 
 
 def same_track(a: Track | None, b: Track | None) -> bool:
@@ -306,6 +330,10 @@ class BandiPC:
         self.font_family = "Malgun Gothic" if "Malgun Gothic" in families else "TkDefaultFont"
         self.overlay_font_family = pick_dot_font(families)
         self.song_detected = False  # 곡이 감지될 때만 자막 띠를 보여준다
+        # 감지 진단 표시용: 창 제목 경로와 GSMTC 경로의 최근 결과.
+        self._window_diagnosis = ""
+        self._media_diagnosis = ""
+        self._diagnosis_shown = ""
 
         self._build_control_window()
         self._build_overlay()
@@ -420,6 +448,15 @@ class BandiPC:
         self.auto_detect_var = tk.BooleanVar(value=bool(self.config["auto_detect"]))
         ttk.Checkbutton(frame, text="자동 감지 켜기", variable=self.auto_detect_var,
                         command=self._on_auto_detect_toggle).pack(anchor="w", **pad)
+        self.detect_youtube_var = tk.BooleanVar(
+            value=bool(self.config.get("detect_youtube", False)))
+        ttk.Checkbutton(frame, text="일반 YouTube 영상도 감지 (기본 끔)",
+                        variable=self.detect_youtube_var,
+                        command=self._on_auto_detect_toggle).pack(anchor="w", **pad)
+        # 감지가 안 될 때 이유를 바로 볼 수 있게 진단 한 줄을 보여준다.
+        self.diagnosis_var = tk.StringVar(value="")
+        ttk.Label(frame, textvariable=self.diagnosis_var, style="Muted.TLabel",
+                  wraplength=440).pack(anchor="w", **pad)
 
         ttk.Separator(frame).pack(fill="x", pady=10)
 
@@ -786,6 +823,7 @@ class BandiPC:
             "show_pron": bool(self.show_pron_var.get()),
             "click_through": bool(self.click_through_var.get()),
             "auto_detect": bool(self.auto_detect_var.get()),
+            "detect_youtube": bool(self.detect_youtube_var.get()),
             "font_size": int(self.font_size_var.get()),
             "font_size_touched": bool(self.config.get("font_size_touched")),
             "alpha": round(clamp_alpha(self.alpha_var.get()), 2),
@@ -860,6 +898,26 @@ class BandiPC:
         self.status_note = text
         self.status_var.set(text)
         self.last_line_index = -2
+
+    def _refresh_diagnosis(self) -> None:
+        """감지 진단 한 줄 갱신. 곡이 없을 때 이유가 보이게 한다.
+
+        일반 YouTube 제외처럼 창 제목 경로의 구체적인 이유가 있으면
+        그걸 먼저 보여주고, 아니면 GSMTC 조회 상태를 보여준다.
+        """
+        window = self._window_diagnosis
+        if self.track is None and "일반 YouTube" in window:
+            text = window
+        elif self._media_diagnosis:
+            text = self._media_diagnosis
+            if self.track is None and window and "감지:" not in window:
+                text = f"{text} / {window}"
+        else:
+            text = window
+        text = f"감지 진단: {text}" if text else ""
+        if text != self._diagnosis_shown:  # 값 바뀔 때만 갱신 (틱 부담 방지)
+            self._diagnosis_shown = text
+            self.diagnosis_var.set(text)
 
     def _start_track(self, track: Track, *, manual: bool = False, position_ms: int = 0,
                      playing: bool = True, position_known: bool = False,
@@ -963,14 +1021,19 @@ class BandiPC:
 
     def _drain_media_session(self) -> None:
         sessions = None
+        last_item = ...  # 진단용: 조회 실패(None)도 최근 결과로 기록한다
         try:
             while True:
                 item = self.media_queue.get_nowait()
+                last_item = item
                 if item is not None:
                     sessions = item  # 조회 실패(None)가 직전 결과를 덮지 않게.
                     # 빈 목록([])은 "재생 중인 세션 없음"이라는 실제 정보다.
         except queue.Empty:
             pass
+        if last_item is not ...:
+            self._media_diagnosis = media_diagnosis(last_item)
+            self._refresh_diagnosis()
         if sessions is None or self.manual_override or not self.auto_detect_var.get():
             return
         now = time.monotonic()
@@ -1052,7 +1115,10 @@ class BandiPC:
     def _poll_detection_once(self) -> None:
         if self.manual_override or not self.auto_detect_var.get():
             return
-        detection = detect_mod.detect_current()
+        detection, diagnosis = detect_mod.detect_with_diagnosis(
+            include_youtube=bool(self.detect_youtube_var.get()))
+        self._window_diagnosis = diagnosis
+        self._refresh_diagnosis()
         now = time.monotonic()
 
         if detection is not None and detection.playing and detection.track is not None:

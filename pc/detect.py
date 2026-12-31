@@ -8,7 +8,10 @@ Windows Media Session(WinRT) API는 winsdk 등 외부 패키지가 필요하므�
 감지 대상 창 제목 규칙:
 - Spotify 데스크톱 앱: 재생 중 "아티스트 - 곡", 일시정지 시 "Spotify"(등)
 - 브라우저 YouTube Music: "곡 | YouTube Music", "곡 - YouTube Music"
-  (창 제목 뒤 브라우저 이름 접미사 허용, 일반 YouTube 영상은 감지하지 않음)
+  (창 제목 뒤 브라우저 이름 접미사 허용)
+- 일반 YouTube 영상: 기본은 감지하지 않음. 사용자가 설정에서 켠 경우에만
+  "제목 | YouTube" / "제목 - YouTube"를 감지한다 (노래 감상용이 아닌
+  영상까지 가사를 찾으려 들 수 있어 opt-in).
 - VLC: "파일명/제목 - VLC media player"
 - foobar2000 / MusicBee / AIMP: "아티스트 - 곡" 형태
 """
@@ -35,6 +38,7 @@ class Detection:
 _PRIORITY = {
     "spotify": 0,
     "youtube_music": 1,
+    "youtube": 2,
     "vlc": 3,
     "foobar2000": 3,
     "musicbee": 3,
@@ -52,6 +56,12 @@ _YOUTUBE_MUSIC_RE = re.compile(
     re.IGNORECASE,
 )
 _YOUTUBE_MUSIC_IDLE = {"youtube music", "홈", "home", "탐색", "explore", "보관함", "library"}
+# 일반 YouTube: "제목 | YouTube", "제목 - YouTube" (+ 브라우저 이름 접미사).
+# "YouTube Music"은 뒤에 구분자가 바로 오지 않아 이 패턴에 걸리지 않는다.
+_YOUTUBE_RE = re.compile(
+    r"^(?P<inner>.+?)\s*[-|–—]\s*YouTube(?:\s*[-|–—]\s*.+)?$",
+    re.IGNORECASE,
+)
 
 
 def _split_artist_title(text: str) -> tuple[str, str]:
@@ -77,8 +87,12 @@ def _parse_youtube_title(text: str) -> tuple[str, str]:
     return clean_artist_name(artist), clean_track_title(title)
 
 
-def parse_window_title(title: str, process_name: str = "") -> Detection | None:
-    """창 제목 하나를 해석한다. 음악 창이 아니면 None. (순수 함수, 테스트 가능)"""
+def parse_window_title(title: str, process_name: str = "",
+                       include_youtube: bool = False) -> Detection | None:
+    """창 제목 하나를 해석한다. 음악 창이 아니면 None. (순수 함수, 테스트 가능)
+
+    include_youtube가 False(기본)면 일반 YouTube 영상은 감지하지 않는다.
+    """
     raw = (title or "").strip()
     if not raw:
         return None
@@ -100,7 +114,6 @@ def parse_window_title(title: str, process_name: str = "") -> Detection | None:
         return None
 
     # --- YouTube Music (브라우저 탭 제목) ---
-    # 일반 YouTube 영상("... - YouTube")은 노래 감상용이 아니므로 무시한다.
     source = "youtube_music"
     m = _YOUTUBE_MUSIC_RE.match(text)
     if m or re.fullmatch(r"YouTube Music(?:\s*[-|–—]\s*.+)?", text, re.IGNORECASE):
@@ -114,6 +127,24 @@ def parse_window_title(title: str, process_name: str = "") -> Detection | None:
             track=Track(title=song, artist=artist, source=source),
             source=source, playing=True, raw_title=raw,
         )
+
+    # --- 일반 YouTube (설정에서 켠 경우에만) ---
+    # 기본값에서는 무시한다: 노래 감상용이 아닌 영상까지 감지하면
+    # 가사 검색이 헛돌고, 탭 제목만으로는 재생/일시정지도 구분이 안 된다.
+    if include_youtube:
+        m = _YOUTUBE_RE.match(text)
+        if m or re.fullmatch(r"YouTube(?:\s*[-|–—]\s*.+)?", text, re.IGNORECASE):
+            inner = m.group("inner").strip() if m else ""
+            if not inner:
+                return Detection(track=None, source="youtube",
+                                 playing=False, raw_title=raw)
+            artist, song = _parse_youtube_title(inner)
+            if not song:
+                return None
+            return Detection(
+                track=Track(title=song, artist=artist, source="youtube"),
+                source="youtube", playing=True, raw_title=raw,
+            )
 
     # --- VLC ---
     if text.endswith(" - VLC media player"):
@@ -241,18 +272,64 @@ def list_window_titles() -> list[tuple[str, str, bool]]:
         return []
 
 
-def detect_current() -> Detection | None:
-    """현재 재생 중인 것으로 보이는 곡 1개. 감지 불가면 None."""
+def ignored_youtube_title(titles) -> str:
+    """감지 대상에서 제외된 일반 YouTube 창 제목이 있으면 그 제목, 없으면 "".
+
+    "재생 중인데 왜 감지가 안 되지?"의 가장 흔한 원인이 이 경우라,
+    설정 창 진단 표시에 쓴다. (순수 함수)
+    """
+    for title, _proc, _fg in titles:
+        text = _NOTIFICATION_PREFIX_RE.sub("", (title or "").strip()).strip()
+        if _YOUTUBE_MUSIC_RE.match(text):
+            continue
+        m = _YOUTUBE_RE.match(text)
+        if m and m.group("inner").strip():
+            return title.strip()
+    return ""
+
+
+def window_diagnosis(titles, detection: Detection | None,
+                     include_youtube: bool = False) -> str:
+    """창 제목 감지 결과 진단 한 줄. (순수 함수)
+
+    감지가 됐으면 소스를, 안 됐으면 이유 후보를 돌려준다.
+    """
+    if detection is not None and detection.playing and detection.track is not None:
+        return f"창 제목 감지: {detection.source} — {detection.track.title}"
+    if not include_youtube:
+        ignored = ignored_youtube_title(titles)
+        if ignored:
+            return (f"일반 YouTube 영상은 감지 대상이 아니에요: {ignored} "
+                    "(설정의 '일반 YouTube 영상도 감지'를 켜면 감지해요)")
+    if detection is not None and not detection.playing:
+        return f"창 제목 감지: {detection.source} 일시정지/대기 상태"
+    if not titles:
+        return "창 제목을 읽지 못했어요 (Windows가 아니거나 열거 실패)"
+    return "감지되는 음악 창이 없어요 (Spotify/YouTube Music/VLC 등)"
+
+
+def detect_with_diagnosis(include_youtube: bool = False,
+                          titles=None) -> tuple[Detection | None, str]:
+    """현재 곡 감지 + 진단 한 줄. 창 열거는 한 번만 한다."""
+    if titles is None:
+        titles = list_window_titles()
     detections = []
-    for title, proc, is_foreground in list_window_titles():
+    for title, proc, is_foreground in titles:
         try:
-            detection = parse_window_title(title, proc)
+            detection = parse_window_title(title, proc,
+                                           include_youtube=include_youtube)
         except Exception:
             continue  # 제목 하나가 이상해도 나머지 창 감지는 계속한다
         if detection is not None:
             detection.foreground = is_foreground
             detections.append(detection)
-    return choose_detection(detections)
+    chosen = choose_detection(detections)
+    return chosen, window_diagnosis(titles, chosen, include_youtube)
+
+
+def detect_current(include_youtube: bool = False) -> Detection | None:
+    """현재 재생 중인 것으로 보이는 곡 1개. 감지 불가면 None."""
+    return detect_with_diagnosis(include_youtube)[0]
 
 
 def detection_available() -> bool:

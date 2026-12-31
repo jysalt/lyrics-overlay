@@ -127,6 +127,44 @@ class DetectParseTest(unittest.TestCase):
         home = detect_mod.parse_window_title("YouTube", "chrome.exe")
         self.assertIsNone(home)  # 접미사가 없으면 음악 창으로 보지 않음
 
+    def test_youtube_opt_in(self):
+        # 설정에서 켠 경우에만 일반 YouTube 영상을 감지한다.
+        title = "ピースサイン - Peace Sign | YouTube"
+        self.assertIsNone(detect_mod.parse_window_title(title, "whale.exe"))
+        d = detect_mod.parse_window_title(title, "whale.exe",
+                                          include_youtube=True)
+        self.assertEqual(d.source, "youtube")
+        self.assertTrue(d.playing)
+        self.assertIn("Peace Sign", d.track.title + d.track.artist)
+        # 브라우저 이름 접미사가 붙어도 감지하고, YouTube Music은
+        # 일반 YouTube로 오인하지 않는다.
+        d = detect_mod.parse_window_title(
+            "IU - 밤편지 - YouTube - 웨일", "whale.exe", include_youtube=True)
+        self.assertEqual((d.source, d.track.title), ("youtube", "밤편지"))
+        d = detect_mod.parse_window_title(
+            "YELLOW GHOST | YouTube Music", "whale.exe", include_youtube=True)
+        self.assertEqual(d.source, "youtube_music")
+        idle = detect_mod.parse_window_title(
+            "YouTube - 웨일", "whale.exe", include_youtube=True)
+        self.assertFalse(idle.playing)
+        self.assertIsNone(idle.track)
+
+    def test_window_diagnosis_explains_ignored_youtube(self):
+        titles = [("ピースサイン - Peace Sign | YouTube", "whale.exe", True),
+                  ("문서 - 메모장", "notepad.exe", False)]
+        detection, diagnosis = detect_mod.detect_with_diagnosis(
+            include_youtube=False, titles=titles)
+        self.assertIsNone(detection)
+        self.assertIn("일반 YouTube 영상은 감지 대상이 아니에요", diagnosis)
+        # 켜면 감지되고 진단도 감지 소스를 보여준다.
+        detection, diagnosis = detect_mod.detect_with_diagnosis(
+            include_youtube=True, titles=titles)
+        self.assertEqual(detection.source, "youtube")
+        self.assertIn("창 제목 감지: youtube", diagnosis)
+        # YouTube Music 창은 제외 진단에 걸리지 않는다.
+        self.assertEqual(detect_mod.ignored_youtube_title(
+            [("YELLOW GHOST | YouTube Music", "whale.exe", True)]), "")
+
     def test_vlc_and_unknown(self):
         d = detect_mod.parse_window_title("Artist_-_Song.mp3 - VLC media player", "vlc.exe")
         self.assertEqual(d.source, "vlc")
@@ -431,10 +469,10 @@ class AutoDetectRegressionTest(unittest.TestCase):
         titles = [("bad", "", False), ("YELLOW GHOST | YouTube Music", "whale.exe", True)]
         real_parse = detect_mod.parse_window_title
 
-        def flaky(title, proc=""):
+        def flaky(title, proc="", **kwargs):
             if title == "bad":
                 raise ValueError("boom")
-            return real_parse(title, proc)
+            return real_parse(title, proc, **kwargs)
 
         with mock.patch.object(detect_mod, "list_window_titles", return_value=titles), \
                 mock.patch.object(detect_mod, "parse_window_title", side_effect=flaky):
@@ -552,5 +590,24 @@ class AllSessionsTest(unittest.TestCase):
         # 이걸로 재개하면 노래를 멈춰도 가사가 계속 나온다.
         import bandi_pc
         self.assertFalse(bandi_pc.title_resume_allowed("youtube_music"))
+        self.assertFalse(bandi_pc.title_resume_allowed("youtube"))
         self.assertTrue(bandi_pc.title_resume_allowed("spotify"))
         self.assertTrue(bandi_pc.title_resume_allowed("vlc"))
+
+    def test_media_diagnosis(self):
+        import bandi_pc
+        # 조회 실패(None)와 재생 없음([])을 구분해서 보여준다.
+        self.assertIn("조회 실패", bandi_pc.media_diagnosis(None))
+        self.assertIn("세션 없음", bandi_pc.media_diagnosis([]))
+        paused = self._sessions([
+            {"title": "Mine", "artist": "Me", "status": "Paused",
+             "position_ms": 0},
+        ])
+        self.assertIn("재생 중인 게 없어요", bandi_pc.media_diagnosis(paused))
+        playing = self._sessions([
+            {"title": "Mine", "artist": "Me", "status": "Playing",
+             "position_ms": 0},
+        ])
+        self.assertIn("재생 중 1개", bandi_pc.media_diagnosis(playing))
+        # 일반 YouTube 감지는 기본 꺼짐 (opt-in).
+        self.assertFalse(bandi_pc.DEFAULT_CONFIG["detect_youtube"])
