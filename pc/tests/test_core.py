@@ -532,6 +532,14 @@ class InitialSyncTest(unittest.TestCase):
         self.assertFalse(bandi_pc.should_seek_to_session(5000, 5300, awaiting_sync=False))
         self.assertTrue(bandi_pc.should_seek_to_session(5000, 6000, awaiting_sync=False))
 
+    def test_user_seek_forward_and_backward_followed(self):
+        # 구간 이동(seek)은 앞/뒤 어느 쪽이든 기준 이상 벌어지면 따라간다.
+        import bandi_pc
+        self.assertTrue(bandi_pc.should_seek_to_session(30_000, 90_000, awaiting_sync=False))
+        self.assertTrue(bandi_pc.should_seek_to_session(90_000, 10_000, awaiting_sync=False))
+        # seek 반영 지연을 줄이려고 폴링 간격은 1초 이하로 유지한다.
+        self.assertLessEqual(bandi_pc.MEDIA_POLL_SEC, 1.0)
+
 
 class MediaSessionReaderTest(unittest.TestCase):
     def test_reader_safe_off_windows_and_close_idempotent(self):

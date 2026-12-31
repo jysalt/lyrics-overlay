@@ -72,7 +72,9 @@ DEFAULT_CONFIG = {
 }
 
 DETECT_INTERVAL_MS = 1200  # 창 제목 감지(백업 경로). 위치 싱크는 GSMTC가 담당
-MEDIA_POLL_SEC = 2.0  # GSMTC 실제 재생 위치 폴링
+# GSMTC 실제 재생 위치 폴링. 구간 이동(seek)이 가사에 빨리 따라오도록
+# 짧게 둔다. 상주 PowerShell 조회라 폴링마다 프로세스를 띄우지 않는다.
+MEDIA_POLL_SEC = 0.5
 # GSMTC 실제 위치와 시계가 이만큼 벌어지면 교정한다. 예전 1.5초 기준은
 # 감지 지연(최대 1.2초)으로 생긴 초기 오차를 그대로 남겨 곡 내내 틀어졌다.
 MEDIA_DRIFT_THRESHOLD_MS = 600
@@ -88,7 +90,7 @@ ABSENCE_UNKNOWN_END_CAP_SEC = 900.0  # 곡 길이를 모를 때 부재가 이만
 PLAYING_SIGNAL_FRESH_SEC = 6.0
 # GSMTC에서 현재 곡 세션이 사라진 뒤 이만큼 지나면 재생이 멈춘 것으로 본다.
 # 다른 탭/창을 보면 세션이 목록에서 일시적으로 빠지거나 제목이 비는 일이
-# 있어, 폴링(2초) 1~2회 누락만으로 숨기지 않도록 넉넉히 둔다.
+# 있어, 폴링 몇 회 누락만으로 숨기지 않도록 넉넉히 둔다.
 # (일시정지 자체는 세션이 남아 있어 즉시 반영되므로 이 유예와 무관하다.)
 GSMTC_ABSENT_GRACE_SEC = 10.0
 # 오버레이 topmost 재고정 주기. 다른 앱(특히 테두리 없는 전체화면)을
@@ -1065,6 +1067,7 @@ class BandiPC:
     # ------------------------------------------------------- 미디어 세션(GSMTC)
     def _media_poll_loop(self) -> None:
         while True:
+            started = time.monotonic()
             try:
                 # 현재 세션 하나가 아니라 전체 세션을 읽는다. 배경 탭/창에서
                 # 재생 중인 세션도 포함돼 포커스 없이 감지할 수 있다.
@@ -1072,8 +1075,11 @@ class BandiPC:
             except Exception:
                 sessions = None  # 조회 오류로 폴링 스레드가 죽으면 안 된다
             self.media_queue.put(sessions)
-            # 평소엔 MEDIA_POLL_SEC 간격, 새 곡이 감지되면 깨워서 즉시 조회.
-            self._media_wake.wait(MEDIA_POLL_SEC)
+            # 조회에 걸린 시간만큼 빼고 기다려 실제 간격을 MEDIA_POLL_SEC로
+            # 유지한다 (안 그러면 조회 시간 + 대기 시간이 돼 seek 반영이 늦다).
+            # 새 곡이 감지되면 깨워서 즉시 조회한다.
+            remaining = MEDIA_POLL_SEC - (time.monotonic() - started)
+            self._media_wake.wait(max(0.0, remaining))
             self._media_wake.clear()
 
     def _drain_media_session(self) -> None:
