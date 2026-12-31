@@ -842,6 +842,7 @@ class WinRTMediaSessionTest(unittest.TestCase):
                     / ".github" / "workflows" / "build-pc-exe.yml")
         text = workflow.read_text(encoding="utf-8")
         self.assertIn("winrt-Windows.Media.Control", text)
+        self.assertIn("winrt-Windows.Foundation", text)
         self.assertIn("--collect-all winrt", text)
 
 

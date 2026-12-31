@@ -259,6 +259,12 @@ def _load_winrt_control():
         _WINRT_CONTROL_CACHE = False
         return None
     try:
+        # Media.Control의 비동기 호출(request_async 등)은
+        # Windows.Foundation 타입을 투영하므로 foundation 패키지도
+        # 필요하다. 없으면 import는 되고 호출 시점에야
+        # ModuleNotFoundError가 나므로 여기서 함께 확인해
+        # PowerShell 폴백으로 넘어가게 한다.
+        import winrt.windows.foundation  # noqa: F401
         from winrt.windows.media.control import (
             GlobalSystemMediaTransportControlsSessionManager,
             GlobalSystemMediaTransportControlsSessionPlaybackStatus,

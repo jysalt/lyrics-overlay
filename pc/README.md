@@ -12,10 +12,11 @@ Android 반디가사의 PC 버전입니다. Windows에서 재생 중인 곡을 �
   원문을 먼저 표시하고, 번역은 청크 단위로 병렬 호출해 끝난 부분부터
   차례로 바꿔 표시합니다. 반복되는 후렴 줄은 한 번만 번역하고, 한글
   발음은 표시 설정이 켜져 있을 때만 생성합니다 (꺼져 있으면 번역이 빠름)
-- exe에는 GSMTC 네이티브 조회용 `winrt-Windows.Media.Control`이 포함됩니다.
+- exe에는 GSMTC 네이티브 조회용 `winrt-Windows.Media.Control`과
+  `winrt-Windows.Foundation`이 포함됩니다.
   소스로 실행할 때 이 패키지가 없으면 상주 PowerShell 조회로 폴백하므로,
   따로 `pip install` 하지 않아도 동작합니다. 네이티브 경로를 쓰려면
-  `pip install "winrt-Windows.Media.Control>=3.2,<4"`를 설치하세요.
+  `pip install "winrt-Windows.Media.Control>=3.2,<4" "winrt-Windows.Foundation>=3.2,<4"`를 설치하세요.
   (그 외 tkinter GUI + urllib 네트워크 + ctypes Win32 호출)
 
 ## 실행법 (Windows)
