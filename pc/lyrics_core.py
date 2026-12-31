@@ -348,6 +348,18 @@ def _synced_lyrics_of(item) -> str:
     return synced if synced and synced != "null" else ""
 
 
+_CJK_RE = re.compile(
+    r"[぀-ヿㇰ-ㇿ一-鿿가-힣ᄀ-ᇿ㄰-㆏]")
+
+
+def _cjk_lyric_ratio(synced: str) -> float:
+    """가사 글자 중 한중일 문자 비율. 로마자 표기본은 0에 가깝다."""
+    letters = [c for c in _TIMESTAMP_RE.sub("", synced or "") if c.isalpha()]
+    if not letters:
+        return 0.0
+    return sum(1 for c in letters if _CJK_RE.match(c)) / len(letters)
+
+
 def fetch_synced_lrc(title: str, artist: str, duration_sec: int = 0) -> str | None:
     """1) /api/get  2) /api/search 폴백.
 
@@ -357,7 +369,8 @@ def fetch_synced_lrc(title: str, artist: str, duration_sec: int = 0) -> str | No
     title = clean_track_title(title)
     artist = clean_artist_name(artist)
 
-    def try_get(req_title: str, req_artist: str) -> str | None:
+    def try_get(req_title: str, req_artist: str) -> tuple[str, str] | None:
+        """(가사, 응답 아티스트) 또는 None."""
         if not req_title or not req_artist:
             return None  # artist_name이 비면 LRCLIB가 400을 준다
         params = {"track_name": req_title, "artist_name": req_artist}
@@ -368,25 +381,35 @@ def fetch_synced_lrc(title: str, artist: str, duration_sec: int = 0) -> str | No
         synced = _synced_lyrics_of(data)
         if not synced:
             return None
+        cand_artist = str(data.get("artistName") or "")
         if lrclib_match_score(title, artist, str(data.get("trackName") or ""),
-                              str(data.get("artistName") or "")) is None:
+                              cand_artist) is None:
             return None
-        return synced
+        return synced, cand_artist
 
-    synced = try_get(title, artist)
-    if synced:
-        return synced
-    if artist and artist.casefold() != title.casefold():
-        # 아티스트/곡이 뒤집혀 파싱됐을 수 있다 (예: '곡 - 아티스트' 제목).
-        synced = try_get(artist, title)
-        if synced:
-            return synced
+    # /api/get은 같은 곡의 등록본 중 하나만 돌려주는데, 일본곡이면
+    # 로마자 표기본이 잡힐 때가 있다('Mamoritai da nante...'처럼 원문이
+    # 영어로 표시됨). 한중일 문자가 거의 없는 가사는 바로 확정하지 않고
+    # 검색에서 같은 곡의 원문 표기본을 먼저 찾아본다. 못 찾으면 이
+    # 가사를 그대로 쓴다(영어곡 등 원래 로마자인 경우).
+    fallback: tuple[str, str] | None = None
+    for i, (req_title, req_artist) in enumerate(((title, artist),
+                                                 (artist, title))):
+        if not req_artist or (i and title.casefold() == artist.casefold()):
+            continue
+        # 두 번째 시도는 아티스트/곡이 뒤집혀 파싱된 경우다.
+        got = try_get(req_title, req_artist)
+        if got:
+            if _cjk_lyric_ratio(got[0]) >= 0.2:
+                return got[0]
+            fallback = fallback or got
+            break
 
     query = f"{title} {artist}".strip()
     search_url = "https://lrclib.net/api/search?" + urllib.parse.urlencode({"q": query})
     results = _http_get_json(search_url)
     if not isinstance(results, list):
-        return None
+        return fallback[0] if fallback else None
     # 게이트(lrclib_match_score)를 통과한 후보들의 순위 점수.
     # 제목 전체가 정확히 같은 후보를, 병기/구분자 부분만 같은 후보보다
     # 앞에 둔다. 예: 'Lemon' 검색 첫 결과 'LemON - Scarlett'는 아티스트
@@ -402,13 +425,28 @@ def fetch_synced_lrc(title: str, artist: str, duration_sec: int = 0) -> str | No
         score = lrclib_match_score(title, artist, cand_title, cand_artist)
         if score is None:
             continue
+        artist_sim = _name_similarity(artist, cand_artist) if artist else 0.0
+        cjk_ratio = _cjk_lyric_ratio(synced)
+        if fallback:
+            # 이미 맞는 가사가 있으니, 검색은 같은 곡의 원문 표기본을
+            # 찾을 때만 쓴다. 아티스트가 다른 동명 곡의 한중일 가사로
+            # 원래 로마자인 곡을 갈아치우지 않는다.
+            same_artist = artist_sim >= 0.5 or _name_similarity(
+                fallback[1], cand_artist) >= 0.5
+            if cjk_ratio < 0.2 or not (same_artist or _CJK_RE.search(
+                    cand_title + cand_artist)):
+                continue
         if _normalize_name(cand_title) in (_normalize_name(title),
                                            _normalize_name(artist)):
             score += 0.1
         if artist:
             # 제목만 정확하고 아티스트가 전혀 다른 후보(동명 다른 곡)가
             # 제목+아티스트 모두 맞는 후보와 동점이 되지 않게 한다.
-            score += 0.1 * _name_similarity(artist, cand_artist)
+            score += 0.1 * artist_sim
+        if cjk_ratio >= 0.2 and (artist_sim >= 0.5 or _CJK_RE.search(
+                title + artist + cand_title + cand_artist)):
+            # 같은 곡의 로마자 표기본보다 원문 표기본을 앞에 둔다.
+            score += 0.05
         item_duration = item.get("duration") or 0
         if duration_sec > 0 and isinstance(item_duration, (int, float)) \
                 and item_duration > 0:
@@ -417,7 +455,7 @@ def fetch_synced_lrc(title: str, artist: str, duration_sec: int = 0) -> str | No
             score -= min(abs(float(item_duration) - duration_sec) / 300.0, 0.2)
         candidates.append((score, cand_artist, synced))
     if not candidates:
-        return None
+        return fallback[0] if fallback else None
     best_score = max(score for score, _, _ in candidates)
     top = [c for c in candidates if c[0] >= best_score - 0.02]
     if artist or len(top) == 1:
@@ -463,7 +501,7 @@ def fetch_synced_lrc(title: str, artist: str, duration_sec: int = 0) -> str | No
         return max(top, key=lambda c: c[0])[2]
     multi = {root: idxs for root, idxs in groups.items() if len(idxs) >= 2}
     if not multi:
-        return None
+        return fallback[0] if fallback else None
 
     def weight(idxs: list[int]) -> float:
         return sum(1.0 / (i + 1) for i in idxs)
@@ -474,7 +512,7 @@ def fetch_synced_lrc(title: str, artist: str, duration_sec: int = 0) -> str | No
             weight(multi[ranked[1]]) * 1.2:
         return max((top[i] for i in multi[ranked[0]]),
                    key=lambda c: c[0])[2]
-    return None
+    return fallback[0] if fallback else None
 
 
 # --------------------------------------------------------------------------
@@ -650,26 +688,21 @@ class LyricsCache:
 
     def _key(self, title, artist, duration_sec, has_key, model,
              need_pron: bool = True) -> str:
-        # v3: 아티스트를 모를 때 동명 곡을 잘못 골라 저장된 캐시(예:
-        # 'Lemon'에 폴란드어 가사)를 무효화한다.
+        # v4: 일본곡 로마자 표기본이 원문으로 저장된 캐시를 무효화한다.
+        # (v3는 아티스트를 모를 때 동명 곡을 잘못 골라 저장된 캐시 무효화)
         # 발음 없이 번역한 캐시를 발음 표시 설정에서 재사용하면 발음이
         # 비어 보이므로, 발음 포함 여부를 키에 넣는다.
         pron_part = "pron" if need_pron else "nopron"
-        raw = f"v3|{title}|{artist}|{duration_sec}|auto|{has_key}|{model}|{pron_part}"
+        raw = f"v4|{title}|{artist}|{duration_sec}|auto|{has_key}|{model}|{pron_part}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
-    def _legacy_key(self, title, artist, duration_sec, has_key, model) -> str:
-        # 발음 구분이 없던 시절의 캐시 (항상 발음 포함이라 그대로 쓸 수 있다).
-        raw = f"v3|{title}|{artist}|{duration_sec}|auto|{has_key}|{model}"
-        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
     def read(self, title, artist, duration_sec, has_key, model,
              need_pron: bool = True) -> list[LyricLine] | None:
         keys = [self._key(title, artist, duration_sec, has_key, model, need_pron)]
         if not need_pron:
-            # 발음 포함 캐시는 발음 없이도 쓸 수 있고, 옛 캐시도 마찬가지다.
+            # 발음 포함 캐시는 발음 없이도 쓸 수 있다.
             keys.append(self._key(title, artist, duration_sec, has_key, model, True))
-            keys.append(self._legacy_key(title, artist, duration_sec, has_key, model))
         arr = None
         for key in keys:
             try:

@@ -150,28 +150,46 @@ class LyricsRepository(private val context: Context) {
             append("https://lrclib.net/api/get?track_name=$encodedTitle&artist_name=$encodedArtist")
             if (durationSec > 0L) append("&duration=$durationSec")
         }
+        // /api/get can return a romanized copy of a Japanese song, showing
+        // the original line in Latin letters. Keep a Latin-only result as a
+        // fallback and look for the native-script copy in search first.
+        var fallback: String? = null
         executeGet(getUrl)?.let { body ->
             // LRCLIB can return a non-JSON 200 body (e.g. an HTML error page); never let
             // a parse failure escape and kill the process.
             val synced = runCatching {
                 JSONObject(body).optString("syncedLyrics", "").trim()
             }.getOrDefault("")
-            if (synced.isNotEmpty() && synced != "null") return synced
+            if (synced.isNotEmpty() && synced != "null") {
+                if (cjkLyricRatio(synced) >= 0.2) return synced
+                fallback = synced
+            }
         }
         if (generation != callGeneration.get()) return null
 
         // 2) Fallback to /api/search + closest duration match
         val searchQuery = URLEncoder.encode("$title $artist".trim(), "UTF-8")
         val searchUrl = "https://lrclib.net/api/search?q=$searchQuery"
-        val searchBody = executeGet(searchUrl) ?: return null
-        val arr = runCatching { JSONArray(searchBody) }.getOrNull() ?: return null
+        val searchBody = executeGet(searchUrl) ?: return fallback
+        val arr = runCatching { JSONArray(searchBody) }.getOrNull() ?: return fallback
         var bestLrc: String? = null
-        var bestDiff = Long.MAX_VALUE
+        var bestScore = Long.MAX_VALUE
 
         for (i in 0 until arr.length()) {
             val item = arr.optJSONObject(i) ?: continue
             val synced = item.optString("syncedLyrics", "").trim()
             if (synced.isEmpty() || synced == "null") continue
+            val nativeScript = cjkLyricRatio(synced) >= 0.2
+            if (fallback != null) {
+                // Only replace the fallback with the same song's
+                // native-script copy, never another artist's same-title song.
+                val sameArtist = item.optString("artistName", "")
+                    .equals(artist, ignoreCase = true)
+                val nativeMeta = CJK_REGEX.containsMatchIn(
+                    item.optString("trackName", "") + item.optString("artistName", "")
+                )
+                if (!nativeScript || (!sameArtist && !nativeMeta)) continue
+            }
 
             val itemDuration = item.optDouble("duration", -1.0)
             val diff = if (durationSec > 0L && itemDuration > 0.0) {
@@ -179,12 +197,21 @@ class LyricsRepository(private val context: Context) {
             } else {
                 0L
             }
-            if (diff < bestDiff) {
-                bestDiff = diff
+            // Native-script copy beats a romanized copy of the same song
+            // unless its duration is far off.
+            val score = diff - if (nativeScript) 30L else 0L
+            if (score < bestScore) {
+                bestScore = score
                 bestLrc = synced
             }
         }
-        return bestLrc
+        return bestLrc ?: fallback
+    }
+
+    private fun cjkLyricRatio(synced: String): Double {
+        val letters = synced.replace(TIMESTAMP_REGEX, "").filter { it.isLetter() }
+        if (letters.isEmpty()) return 0.0
+        return letters.count { CJK_REGEX.matches(it.toString()) }.toDouble() / letters.length
     }
 
     private fun translateWithGeminiFallback(
@@ -385,7 +412,8 @@ class LyricsRepository(private val context: Context) {
         hasKey: Boolean,
         model: String,
     ): String {
-        val raw = "$title|$artist|$durationSec|$showPron|$hasKey|$model"
+        // v2: invalidate caches saved from a romanized copy of the lyrics.
+        val raw = "v2|$title|$artist|$durationSec|$showPron|$hasKey|$model"
         val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
         return digest.joinToString("") { "%02x".format(it) }.take(32)
     }
@@ -398,6 +426,9 @@ class LyricsRepository(private val context: Context) {
             "gemini-3.6-flash",
             "gemini-3.8-flash",
         )
+
+        private val CJK_REGEX = Regex("[\\u3040-\\u30FF\\u31F0-\\u31FF\\u4E00-\\u9FFF\\uAC00-\\uD7A3\\u1100-\\u11FF\\u3130-\\u318F]")
+        private val TIMESTAMP_REGEX = Regex("\\[\\d{1,3}:\\d{2}(?:[.:]\\d{1,3})?\\]")
 
         private val TITLE_NOISE_REGEX = Regex(
             """\s*[\(\[](official\s*(mv|music\s*video|audio|video|lyric\s*video)?|lyric\s*video|mv|m/v|audio|hd|4k|lyrics?|full\s*ver\.?|live)[\)\]]\s*""",

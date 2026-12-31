@@ -383,6 +383,54 @@ class LrclibTest(unittest.TestCase):
                 core.fetch_synced_lrc("Peace Sign", "ピースサイン", 240),
                 "[00:01]right")
 
+    def test_get_romaji_replaced_by_native_script_from_search(self):
+        # 실제 사례: /api/get이 일본곡 로마자 표기본을 돌려줘 원문이
+        # 'Mamoritai da nante ieru hodo'처럼 영어로 표시됐다.
+        fake = fake_urlopen_factory([
+            ("/api/get", {"trackName": "Song", "artistName": "Artist",
+                          "syncedLyrics": "[00:01]Mamoritai da nante ieru hodo"}),
+            ("/api/search", [
+                {"trackName": "Song", "artistName": "Artist",
+                 "syncedLyrics": "[00:01]守りたいだなんて言えるほど",
+                 "duration": 200},
+            ]),
+        ])
+        with mock.patch.object(core.urllib.request, "urlopen", fake):
+            self.assertEqual(core.fetch_synced_lrc("Song", "Artist", 200),
+                             "[00:01]守りたいだなんて言えるほど")
+
+    def test_get_latin_kept_when_search_native_is_other_artist(self):
+        # 원래 로마자인 곡을 아티스트가 다른 동명 곡의 원문 가사로
+        # 갈아치우면 안 된다.
+        fake = fake_urlopen_factory([
+            ("/api/get", {"trackName": "Song", "artistName": "Artist",
+                          "syncedLyrics": "[00:01]hello world"}),
+            ("/api/search", [
+                {"trackName": "Song", "artistName": "Someone Else",
+                 "syncedLyrics": "[00:01]守りたいだなんて言えるほど",
+                 "duration": 200},
+            ]),
+        ])
+        with mock.patch.object(core.urllib.request, "urlopen", fake):
+            self.assertEqual(core.fetch_synced_lrc("Song", "Artist", 200),
+                             "[00:01]hello world")
+
+    def test_search_prefers_native_script_same_artist(self):
+        fake = fake_urlopen_factory([
+            ("/api/get", "<html>not found</html>"),
+            ("/api/search", [
+                {"trackName": "Song", "artistName": "Artist",
+                 "syncedLyrics": "[00:01]Mamoritai da nante ieru hodo",
+                 "duration": 200},
+                {"trackName": "Song", "artistName": "Artist",
+                 "syncedLyrics": "[00:01]守りたいだなんて言えるほど",
+                 "duration": 200},
+            ]),
+        ])
+        with mock.patch.object(core.urllib.request, "urlopen", fake):
+            self.assertEqual(core.fetch_synced_lrc("Song", "Artist", 200),
+                             "[00:01]守りたいだなんて言えるほど")
+
     def test_get_mismatch_falls_through_to_search(self):
         fake = fake_urlopen_factory([
             ("/api/get", {"trackName": "Other Song", "artistName": "Someone",
