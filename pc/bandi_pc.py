@@ -81,6 +81,17 @@ WS_EX_APPWINDOW = 0x00040000    # 작업 표시줄에 강제로 뜨게 함 (오�
 WS_EX_TRANSPARENT = 0x00000020  # 클릭 통과
 WS_EX_LAYERED = 0x00080000
 
+# 자막 띠는 배경 창 + 글자 창 2개로 나눈다.
+# - 배경 창: 검은 띠만 있고 -alpha(투명도 슬라이더)가 여기에만 적용된다.
+# - 글자 창: 배경색을 색상 키로 투명 처리(-transparentcolor)하고 알파는
+#   건드리지 않아 글자가 항상 또렷하게 보인다. (한 창에 -alpha와
+#   -transparentcolor를 같이 걸면 서로 덮어써서 분리해야 한다.)
+# 색상 키는 검정에 가까운 색이라 글자 안티앨리어싱 가장자리가 어둡게
+# 남아 밝은 배경에서도 글자가 읽히고, 검정 글자 프리셋(#000000)과도
+# 겹치지 않아 검정 글자가 사라지지 않는다.
+OVERLAY_BG_COLOR = "black"
+OVERLAY_KEY_COLOR = "#010203"
+
 # 제어 창 색상 (ttk clam 테마 기준)
 UI_BG = "#EEF1F5"
 UI_SURFACE = "#FFFFFF"
@@ -92,13 +103,26 @@ UI_BORDER = "#D8DEE8"
 
 
 def overlay_exstyle(style: int, click_through: bool) -> int:
-    """오버레이 확장 스타일 계산: 항상 도구 창으로, 클릭 통과만 토글."""
-    style = (style | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW
+    """오버레이 확장 스타일 계산: 항상 도구 창 + 레이어드 창, 클릭 통과만 토글.
+
+    배경 창의 -alpha와 글자 창의 색상 키 투명은 둘 다 레이어드 창
+    (WS_EX_LAYERED)이어야 동작하므로 클릭 통과 여부와 무관하게 유지한다.
+    """
+    style = (style | WS_EX_TOOLWINDOW | WS_EX_LAYERED) & ~WS_EX_APPWINDOW
     if click_through:
-        style |= WS_EX_TRANSPARENT | WS_EX_LAYERED
+        style |= WS_EX_TRANSPARENT
     else:
         style &= ~WS_EX_TRANSPARENT
     return style
+
+
+def clamp_alpha(value) -> float:
+    """배경 투명도(불투명도) 값을 0.0~1.0으로 제한한다. 글자에는 적용 안 함."""
+    try:
+        alpha = float(value)
+    except (TypeError, ValueError):
+        return float(DEFAULT_CONFIG["alpha"])
+    return max(0.0, min(1.0, alpha))
 
 
 def load_config(path: Path) -> dict:
@@ -111,6 +135,7 @@ def load_config(path: Path) -> dict:
         pass
     config["model"] = migrate_model(str(config.get("model") or ""))
     config["overlay_visible"] = bool(config.get("overlay_visible", True))
+    config["alpha"] = clamp_alpha(config.get("alpha"))
     # 옛 기본 크기(22)는 너무 크다는 피드백으로 새 기본값 16으로 한 번만 낮춘다.
     # 사용자가 직접 바꾼 크기는 font_size_touched가 저장돼 있어 유지된다.
     if not config.get("font_size_touched") and config.get("font_size") == 22:
@@ -388,9 +413,10 @@ class BandiPC:
                   anchor="center").grid(row=0, column=3)
         ttk.Button(sliders, text="+", width=3,
                    command=lambda: self._adjust_font_size(1)).grid(row=0, column=4, padx=1)
+        # 왼쪽으로 갈수록 배경만 투명해지고 글자는 항상 또렷하다.
         ttk.Label(sliders, text="배경 투명도").grid(row=1, column=0, sticky="e", padx=2)
-        self.alpha_var = tk.DoubleVar(value=float(self.config["alpha"]))
-        ttk.Scale(sliders, from_=0.3, to=1.0, variable=self.alpha_var, length=180,
+        self.alpha_var = tk.DoubleVar(value=clamp_alpha(self.config["alpha"]))
+        ttk.Scale(sliders, from_=0.0, to=1.0, variable=self.alpha_var, length=180,
                   command=lambda _v: self._on_display_setting()).grid(row=1, column=1)
 
         ttk.Separator(frame).pack(fill="x", pady=10)
@@ -416,11 +442,32 @@ class BandiPC:
 
     # --------------------------------------------------------------- 오버레이
     def _build_overlay(self) -> None:
+        # 배경 창 (검은 띠 전용, 투명도 슬라이더는 여기에만 적용)
+        bg_window = tk.Toplevel(self.root)
+        self.overlay_bg = bg_window
+        bg_window.overrideredirect(True)
+        bg_window.attributes("-topmost", True)
+        bg_window.configure(bg=OVERLAY_BG_COLOR)
+        self.overlay_bg_frame = tk.Frame(bg_window, bg=OVERLAY_BG_COLOR)
+        self.overlay_bg_frame.pack(fill="both", expand=True)
+
+        # 글자 창 (색상 키로 배경만 투명, 글자는 불투명하게 유지)
         overlay = tk.Toplevel(self.root)
         self.overlay = overlay
         overlay.overrideredirect(True)          # 제목 표시줄 없음
         overlay.attributes("-topmost", True)    # 항상 위
-        overlay.configure(bg="black")
+        overlay.configure(bg=OVERLAY_KEY_COLOR)
+        try:
+            overlay.attributes("-transparentcolor", OVERLAY_KEY_COLOR)
+            self._bg_only_alpha = True
+            text_bg = OVERLAY_KEY_COLOR
+        except tk.TclError:
+            # 색상 키 투명을 지원하지 않는 환경(비Windows 등)에서는
+            # 기존처럼 한 창으로 폴백한다. 배경 창은 띄우지 않는다.
+            self._bg_only_alpha = False
+            text_bg = OVERLAY_BG_COLOR
+            overlay.configure(bg=OVERLAY_BG_COLOR)
+            bg_window.withdraw()
 
         screen_w = overlay.winfo_screenwidth()
         screen_h = overlay.winfo_screenheight()
@@ -430,26 +477,30 @@ class BandiPC:
         self.overlay_x = int(saved_x) if isinstance(saved_x, int) else (screen_w - self.overlay_width) // 2
         self.overlay_bottom = int(saved_bottom) if isinstance(saved_bottom, int) else screen_h - 70
 
-        frame = tk.Frame(overlay, bg="black", width=self.overlay_width)
+        frame = tk.Frame(overlay, bg=text_bg, width=self.overlay_width)
         self.overlay_frame = frame
         frame.pack(fill="both", expand=True)
         frame.pack_propagate(False)  # 너비 고정, 높이는 _place_overlay에서 계산
         wrap = self.overlay_width - 32
-        self.label_original = tk.Label(frame, bg="black", wraplength=wrap, justify="center",
+        self.label_original = tk.Label(frame, bg=text_bg, wraplength=wrap, justify="center",
                                        text="반디가사 PC")
-        self.label_translation = tk.Label(frame, bg="black", wraplength=wrap, justify="center")
-        self.label_pronunciation = tk.Label(frame, bg="black", wraplength=wrap, justify="center")
+        self.label_translation = tk.Label(frame, bg=text_bg, wraplength=wrap, justify="center")
+        self.label_pronunciation = tk.Label(frame, bg=text_bg, wraplength=wrap, justify="center")
         self.label_original.pack(pady=(8, 0), padx=16)
         self.label_translation.pack(pady=(2, 0), padx=16)
         self.label_pronunciation.pack(pady=(2, 8), padx=16)
 
+        # 글자 창의 투명 영역을 클릭하면 배경 창이 클릭을 받으므로
+        # 배경 창에도 같은 드래그/더블클릭 동작을 건다.
         for widget in (overlay, frame, self.label_original,
-                       self.label_translation, self.label_pronunciation):
+                       self.label_translation, self.label_pronunciation,
+                       bg_window, self.overlay_bg_frame):
             widget.bind("<ButtonPress-1>", self._drag_start)
             widget.bind("<B1-Motion>", self._drag_move)
             widget.bind("<Double-Button-1>", self._show_control_window)
         self._drag_offset = (0, 0)
         overlay.update_idletasks()
+        bg_window.update_idletasks()
         self._apply_overlay_exstyle()
         self._place_overlay()
 
@@ -482,6 +533,20 @@ class BandiPC:
             total += pady_top + rows * font.metrics("linespace")
         return total
 
+    def _restack_overlay(self) -> None:
+        """글자 창이 배경 창보다 항상 위에 오게 한다.
+
+        배경 영역을 클릭하면 배경 창이 앞으로 올라와 글자를 덮을 수 있어
+        배치/표시 때마다 순서를 다시 맞춘다.
+        """
+        if not self._bg_only_alpha:
+            return
+        try:
+            if self.overlay.winfo_ismapped() and self.overlay_bg.winfo_ismapped():
+                self.overlay.lift(self.overlay_bg)
+        except tk.TclError:
+            pass
+
     def _place_overlay(self) -> None:
         height = self._overlay_height()
         self.overlay_frame.configure(height=height)
@@ -490,9 +555,13 @@ class BandiPC:
         x = max(0, min(self.overlay_x, screen_w - self.overlay_width))
         bottom = max(height, min(self.overlay_bottom, screen_h))
         self.overlay_x, self.overlay_bottom = x, bottom
-        self.overlay.geometry(f"{self.overlay_width}x{height}+{x}+{bottom - height}")
+        geometry = f"{self.overlay_width}x{height}+{x}+{bottom - height}"
+        self.overlay_bg.geometry(geometry)  # 배경/글자 창 위치·크기 동기화
+        self.overlay.geometry(geometry)
+        self._restack_overlay()
 
     def _drag_start(self, event) -> None:
+        self._restack_overlay()  # 배경 창 클릭으로 글자가 덮이지 않게
         self._drag_offset = (event.x_root - self.overlay.winfo_x(),
                              event.y_root - self.overlay.winfo_y())
 
@@ -524,14 +593,16 @@ class BandiPC:
             get_long.restype = ctypes.c_ssize_t
             set_long.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
             set_long.restype = ctypes.c_ssize_t
-            hwnd = user32.GetParent(self.overlay.winfo_id()) or self.overlay.winfo_id()
             click_through = bool(getattr(self, "click_through_var", None)
                                  and self.click_through_var.get())
-            style = overlay_exstyle(int(get_long(hwnd, GWL_EXSTYLE)), click_through)
-            set_long(hwnd, GWL_EXSTYLE, style)
-            # 스타일 변경을 즉시 반영 (이동/크기/순서/포커스는 건드리지 않음)
-            swp = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020  # NOSIZE|NOMOVE|NOZORDER|NOACTIVATE|FRAMECHANGED
-            user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, swp)
+            # 배경 창과 글자 창 둘 다 도구 창/클릭 통과 대상이다.
+            for window in (self.overlay_bg, self.overlay):
+                hwnd = user32.GetParent(window.winfo_id()) or window.winfo_id()
+                style = overlay_exstyle(int(get_long(hwnd, GWL_EXSTYLE)), click_through)
+                set_long(hwnd, GWL_EXSTYLE, style)
+                # 스타일 변경을 즉시 반영 (이동/크기/순서/포커스는 건드리지 않음)
+                swp = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020  # NOSIZE|NOMOVE|NOZORDER|NOACTIVATE|FRAMECHANGED
+                user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, swp)
         except Exception:
             pass
 
@@ -552,8 +623,14 @@ class BandiPC:
                 self.label_pronunciation.pack(pady=(2, 8), padx=16)
         else:
             self.label_pronunciation.pack_forget()
+        # 투명도는 배경 창에만 적용한다. 글자 창은 -alpha를 건드리지
+        # 않아야 색상 키 투명이 유지되고 글자가 항상 또렷하게 보인다.
+        alpha = clamp_alpha(self.alpha_var.get())
         try:
-            self.overlay.attributes("-alpha", float(self.alpha_var.get()))
+            if self._bg_only_alpha:
+                self.overlay_bg.attributes("-alpha", alpha)
+            else:
+                self.overlay.attributes("-alpha", alpha)
         except tk.TclError:
             pass
         self._apply_overlay_exstyle()
@@ -567,7 +644,7 @@ class BandiPC:
             "auto_detect": bool(self.auto_detect_var.get()),
             "font_size": int(self.font_size_var.get()),
             "font_size_touched": bool(self.config.get("font_size_touched")),
-            "alpha": round(float(self.alpha_var.get()), 2),
+            "alpha": round(clamp_alpha(self.alpha_var.get()), 2),
             "color_original": self.color_vars["color_original"].get(),
             "color_translation": self.color_vars["color_translation"].get(),
             "color_pronunciation": self.color_vars["color_pronunciation"].get(),
@@ -599,15 +676,22 @@ class BandiPC:
         self._save_config()
 
     def _refresh_overlay_visibility(self) -> None:
-        """자막 띠는 (표시 켜짐) AND (곡 감지됨)일 때만 보인다."""
+        """자막 띠는 (표시 켜짐) AND (곡 감지됨)일 때만 보인다.
+
+        배경 창과 글자 창은 항상 함께 표시/숨김한다.
+        """
         if self.overlay_visible_var.get() and self.song_detected:
             self._apply_overlay_exstyle()
+            if self._bg_only_alpha:
+                self.overlay_bg.deiconify()
             self.overlay.deiconify()
             self._apply_overlay_exstyle()  # deiconify가 스타일을 되돌리는 경우 대비
+            self.overlay_bg.attributes("-topmost", True)
             self.overlay.attributes("-topmost", True)
-            self._place_overlay()
+            self._place_overlay()  # 배치 + 글자 창을 배경 위로
         else:
             self.overlay.withdraw()
+            self.overlay_bg.withdraw()
 
     def _on_auto_detect_toggle(self) -> None:
         self._collect_config()

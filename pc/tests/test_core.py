@@ -294,6 +294,40 @@ class OverlayWindowStyleTest(unittest.TestCase):
             path.write_text(json.dumps({"overlay_visible": False}), encoding="utf-8")
             self.assertFalse(bandi_pc.load_config(path)["overlay_visible"])
 
+    def test_layered_kept_without_click_through(self):
+        # 배경 -alpha / 글자 색상 키 투명은 클릭 통과가 꺼져 있어도
+        # 레이어드 창이어야 하므로 WS_EX_LAYERED가 유지돼야 한다.
+        import bandi_pc
+        style = bandi_pc.overlay_exstyle(0, click_through=False)
+        self.assertTrue(style & bandi_pc.WS_EX_LAYERED)
+        self.assertFalse(style & bandi_pc.WS_EX_TRANSPARENT)
+
+    def test_clamp_alpha(self):
+        import bandi_pc
+        self.assertEqual(bandi_pc.clamp_alpha(0.5), 0.5)
+        self.assertEqual(bandi_pc.clamp_alpha(0), 0.0)
+        self.assertEqual(bandi_pc.clamp_alpha(-1), 0.0)
+        self.assertEqual(bandi_pc.clamp_alpha(2), 1.0)
+        self.assertEqual(bandi_pc.clamp_alpha("bad"),
+                         bandi_pc.DEFAULT_CONFIG["alpha"])
+        self.assertEqual(bandi_pc.clamp_alpha(None),
+                         bandi_pc.DEFAULT_CONFIG["alpha"])
+
+    def test_alpha_config_clamped_on_load(self):
+        import bandi_pc
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text(json.dumps({"alpha": 5}), encoding="utf-8")
+            self.assertEqual(bandi_pc.load_config(path)["alpha"], 1.0)
+            path.write_text(json.dumps({"alpha": 0.2}), encoding="utf-8")
+            self.assertEqual(bandi_pc.load_config(path)["alpha"], 0.2)
+
+    def test_key_color_differs_from_text_presets(self):
+        # 색상 키와 같은 색의 글자는 투명해져 사라지므로 프리셋과 겹치면 안 된다.
+        import bandi_pc
+        presets = {c.lower() for c in bandi_pc.COLOR_PRESETS.values()}
+        self.assertNotIn(bandi_pc.OVERLAY_KEY_COLOR.lower(), presets)
+
 
 class MediaSessionTest(unittest.TestCase):
     def test_parse_playing(self):
