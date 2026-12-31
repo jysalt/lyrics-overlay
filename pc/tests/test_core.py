@@ -266,3 +266,23 @@ class LoadLyricsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MediaSessionTest(unittest.TestCase):
+    def test_parse_playing(self):
+        from media_session import parse_session_json
+        s = parse_session_json('{"title":"YELLOW GHOST","artist":"Kenshi Yonezu","status":"Playing","position_ms":104000,"end_ms":173000}')
+        self.assertIsNotNone(s)
+        self.assertTrue(s.playing)
+        self.assertEqual(s.position_ms, 104000)
+
+    def test_parse_empty(self):
+        from media_session import parse_session_json
+        self.assertIsNone(parse_session_json("{}"))
+        self.assertIsNone(parse_session_json("not json"))
+        self.assertIsNone(parse_session_json('{"title":"","status":"Playing"}'))
+
+    def test_parse_paused(self):
+        from media_session import parse_session_json
+        s = parse_session_json('{"title":"A","artist":"","status":"Paused","position_ms":5000}')
+        self.assertFalse(s.playing)

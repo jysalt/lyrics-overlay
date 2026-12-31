@@ -25,6 +25,7 @@ from tkinter import ttk
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import detect as detect_mod
+import media_session as media_mod
 from lyrics_core import (
     DEFAULT_MODEL,
     LyricsCache,
@@ -67,7 +68,8 @@ DEFAULT_CONFIG = {
     "overlay_bottom": None,
 }
 
-DETECT_INTERVAL_MS = 1500
+DETECT_INTERVAL_MS = 700
+MEDIA_POLL_SEC = 2.0  # GSMTC 실제 재생 위치 폴링
 TICK_INTERVAL_MS = 200
 ABSENCE_PAUSE_SEC = 15.0  # 감지 창이 사라진 지 이만큼 지나면 시계 일시정지
 
@@ -108,6 +110,16 @@ def pick_dot_font(families) -> str:
     return "TkFixedFont"
 
 
+def same_track(a: Track | None, b: Track | None) -> bool:
+    """소스가 달라도 같은 곡인지 (GSMTC vs 창 제목 감지 충돌 방지)."""
+    if a is None or b is None:
+        return False
+    if a.title.strip().lower() != b.title.strip().lower():
+        return False
+    aa, bb = a.artist.strip().lower(), b.artist.strip().lower()
+    return not aa or not bb or aa == bb or aa in bb or bb in aa
+
+
 class BandiPC:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -140,6 +152,8 @@ class BandiPC:
         self._refresh_overlay_visibility()  # 시작 시 곡이 없으면 숨김
         self._set_status(self._initial_status())
 
+        self.media_queue: queue.Queue = queue.Queue()
+        threading.Thread(target=self._media_poll_loop, daemon=True).start()
         self.root.after(TICK_INTERVAL_MS, self._tick)
         self.root.after(300, self._poll_detection)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -203,6 +217,13 @@ class BandiPC:
         ttk.Button(sync, text="초기화", width=7,
                    command=lambda: self._set_sync(0)).pack(side="left")
         self._refresh_sync_label()
+        big_sync = ttk.Frame(frame)
+        big_sync.pack(anchor="w", **pad)
+        for label, delta in (("-5초", -5000), ("-1초", -1000), ("+1초", 1000), ("+5초", 5000)):
+            ttk.Button(big_sync, text=label, width=7,
+                       command=lambda d=delta: self._adjust_sync(d)).pack(side="left", padx=2)
+        ttk.Button(big_sync, text="다음 줄 시작에 맞추기 (N)",
+                   command=self._snap_to_next_line).pack(side="left", padx=6)
 
         seek = ttk.Frame(frame)
         seek.pack(anchor="w", **pad)
@@ -498,7 +519,7 @@ class BandiPC:
         self.status_var.set(text)
         self.last_line_index = -2
 
-    def _start_track(self, track: Track, *, manual: bool = False) -> None:
+    def _start_track(self, track: Track, *, manual: bool = False, position_ms: int = 0, playing: bool = True) -> None:
         self.track = track
         self.song_detected = True
         self._refresh_overlay_visibility()
@@ -507,7 +528,9 @@ class BandiPC:
         self.paused_by_source = False
         self.paused_by_absence = False
         self.last_seen_at = time.monotonic()
-        self.clock.start(0)
+        self.clock.start(position_ms)
+        if not playing:
+            self.clock.pause()
         label = f"{track.artist} - {track.title}" if track.artist else track.title
         self.track_var.set(f"♪ {label}  ({track.source})")
         self._set_status("가사 불러오는 중…")
@@ -553,6 +576,56 @@ class BandiPC:
                 self.lines = resolved.lines
             self._set_status(resolved.status_note)
 
+    # ------------------------------------------------------- 미디어 세션(GSMTC)
+    def _media_poll_loop(self) -> None:
+        while True:
+            session = media_mod.read_media_session()
+            self.media_queue.put(session)
+            time.sleep(MEDIA_POLL_SEC)
+
+    def _drain_media_session(self) -> None:
+        session = None
+        try:
+            while True:
+                session = self.media_queue.get_nowait()
+        except queue.Empty:
+            pass
+        if session is None or self.manual_override or not self.auto_detect_var.get():
+            return
+        from lyrics_core import clean_artist_name, clean_track_title
+        track = Track(title=clean_track_title(session.title),
+                      artist=clean_artist_name(session.artist),
+                      duration_sec=session.end_ms // 1000, source="media_session")
+        if not track.title:
+            return
+        if not same_track(self.track, track):
+            self._start_track(track, position_ms=session.position_ms,
+                              playing=session.playing)
+            self._set_status("실제 재생 위치로 싱크를 맞췄어요.")
+            return
+        # 같은 곡: 실제 위치와 1.5초 이상 벌어지면 시계를 실제 위치로 교정
+        self.last_seen_at = time.monotonic()
+        if not self.song_detected:
+            self.song_detected = True
+            self._refresh_overlay_visibility()
+        if session.playing and not self.clock.playing and not self.paused_by_source:
+            self.clock.resume()
+        if not session.playing and self.clock.playing:
+            self.clock.pause()
+            self.paused_by_source = True
+        if abs(self.clock.raw_position_ms() - session.position_ms) > 1500:
+            self.clock.seek(session.position_ms)
+
+    def _snap_to_next_line(self) -> None:
+        if not self.lines:
+            return
+        position = self.clock.position_ms()
+        for line in self.lines:
+            if line.time_ms > position + 100:
+                self.clock.seek(max(0, line.time_ms - self.clock.offset_ms))
+                self.last_line_index = -2
+                return
+
     # ------------------------------------------------------------------ 감지
     def _poll_detection(self) -> None:
         self._poll_detection_once()
@@ -565,7 +638,7 @@ class BandiPC:
         now = time.monotonic()
 
         if detection is not None and detection.playing and detection.track is not None:
-            if self.track is None or detection.track.key != self.track.key:
+            if not same_track(self.track, detection.track):
                 self._start_track(detection.track)
             else:
                 self.last_seen_at = now
@@ -681,6 +754,8 @@ class BandiPC:
             self._adjust_sync(-500)
         elif key in ("bracketright",):
             self._adjust_sync(500)
+        elif key in ("n", "N"):
+            self._snap_to_next_line()
         elif key in ("r", "R"):
             self._restart()
         elif key in ("p", "P"):
@@ -699,6 +774,7 @@ class BandiPC:
 
     # ------------------------------------------------------------------ 표시 갱신
     def _tick(self) -> None:
+        self._drain_media_session()
         self._drain_results()
         position = self.clock.position_ms()
         state = "재생 중" if self.clock.playing else "정지"
@@ -711,6 +787,8 @@ class BandiPC:
         if index != self.last_line_index:
             self.last_line_index = index
             self._render_line(index)
+        self.media_queue: queue.Queue = queue.Queue()
+        threading.Thread(target=self._media_poll_loop, daemon=True).start()
         self.root.after(TICK_INTERVAL_MS, self._tick)
 
     def _render_line(self, index: int) -> None:
