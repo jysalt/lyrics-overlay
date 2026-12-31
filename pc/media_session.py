@@ -45,6 +45,11 @@ function Write-GsmtcError($message) {
   # 실패 사유를 stderr로 남긴다. stdout은 JSON 한 줄 전용이라 섞으면 안 된다.
   try { [Console]::Error.WriteLine($message) } catch {}
 }
+function Write-GsmtcStage($stage) {
+  # 초기화 단계 표시. 타임아웃이 나도 어느 단계에서 멈췄는지 진단에 남는다.
+  Write-GsmtcError ("gsmtc_stage: " + $stage)
+}
+Write-GsmtcStage 'script_start'
 function Await-Task($task, $type, $timeoutMs) {
   $m = $script:AsTaskGeneric.MakeGenericMethod($type)
   $net = $m.Invoke($null, @($task))
@@ -55,12 +60,16 @@ function Await-Task($task, $type, $timeoutMs) {
 function Initialize-Gsmtc {
   if ($null -ne $script:SessionManager) { return $true }
   try {
+    Write-GsmtcStage 'init_addtype'
     Add-Type -AssemblyName System.Runtime.WindowsRuntime
     $script:AsTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() |
       Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and
         $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+    Write-GsmtcStage 'init_type'
     [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,Windows.Media.Control,ContentType=WindowsRuntime] | Out-Null
+    Write-GsmtcStage 'init_request'
     $script:SessionManager = Await-Task ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]) 5000
+    Write-GsmtcStage 'init_done'
     return ($null -ne $script:SessionManager)
   } catch {
     $script:LastGsmtcError = $_.Exception.Message
@@ -118,9 +127,10 @@ try {
 }
 """
 _PS_SCRIPT = _PS_FUNCTION + "\nGet-SessionsJson\n"
-# 상주 모드: 초기화는 시작할 때 1회, 이후 stdin 한 줄마다 JSON 한 줄 응답
+# 상주 모드: stdin 한 줄마다 JSON 한 줄 응답. 초기화는 첫 요청 때
+# Get-SessionsJson 안에서 1회만 한다. 루프 진입 전에 미리 초기화하면
+# 실패 시 5초 대기가 두 번 겹쳐 첫 조회 타임아웃(15초)을 다 태운다.
 _PS_LOOP_SCRIPT = _PS_FUNCTION + r"""
-Initialize-Gsmtc | Out-Null
 while ($null -ne ($line = [Console]::In.ReadLine())) {
   [Console]::Out.WriteLine((Get-SessionsJson))
   [Console]::Out.Flush()
@@ -249,7 +259,7 @@ def read_media_session(timeout_sec: float = 8.0) -> MediaSession | None:
     try:
         # 인라인 -Command라 실행 정책 우회는 필요 없다.
         proc = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive",
+            ["powershell.exe", "-MTA", "-NoProfile", "-NonInteractive",
              "-Command", _PS_SCRIPT],
             capture_output=True, text=True, encoding="utf-8",
             errors="replace", timeout=timeout_sec,
@@ -301,6 +311,18 @@ class MediaSessionReader:
         except (OSError, ValueError):
             pass
 
+    def _drain_stderr_briefly(self, wait_sec: float = 0.2) -> None:
+        """stderr 수집 스레드가 마지막 줄을 읽을 시간을 잠깐 준다.
+
+        타임아웃 직후 바로 close()하면 단계 표시(gsmtc_stage)나 실패
+        사유가 파이프에 남아 있어도 진단에 못 실린다.
+        """
+        # 이미 읽은 단계보다 최신 줄이 파이프에 있을 수 있어 일단 잠깐 쉰다.
+        time.sleep(0.05)
+        deadline = time.monotonic() + wait_sec
+        while not self._stderr_tail and time.monotonic() < deadline:
+            time.sleep(0.01)
+
     def _register_failure(self) -> None:
         self._consecutive_failures += 1
         self._next_attempt_at = (time.monotonic()
@@ -323,9 +345,11 @@ class MediaSessionReader:
             return None
         try:
             # 인라인 -Command라 실행 정책 우회는 필요 없다.
+            # -MTA: 기본 STA에서 WinRT 비동기 완료가 메시지 펌프에 묶여
+            # Wait()가 타임아웃나는 교착을 피한다.
             # stderr는 버리지 않고 모아 진단에 쓴다 (_collect_stderr).
             self._proc = subprocess.Popen(
-                ["powershell.exe", "-NoProfile", "-NonInteractive",
+                ["powershell.exe", "-MTA", "-NoProfile", "-NonInteractive",
                  "-Command", _PS_LOOP_SCRIPT],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, text=True, encoding="utf-8",
@@ -390,6 +414,8 @@ class MediaSessionReader:
             reader.start()
             reader.join(timeout_sec)
             if reader.is_alive():
+                # close 전에 stderr(단계 표시/실패 사유)를 먼저 회수한다.
+                self._drain_stderr_briefly()
                 self._set_error("timeout", f"{timeout_sec:.1f}s")
                 self.close()  # 죽이면 막힌 readline도 풀린다
                 self._register_failure()

@@ -74,7 +74,9 @@ Android 반디가사의 PC 버전입니다. Windows에서 재생 중인 곡을 �
 감지 대상에서 제외된 것인지, 미디어 세션(GSMTC) 조회가 실패해 창 제목
 감지로만 동작 중인지, 세션은 있는데 재생 중인 게 없는지를 보여줍니다.
 GSMTC 조회 실패면 괄호 안에 사유(`exit_code`/`timeout`/`empty_line`/
-`stderr` 등)도 함께 표시됩니다.
+`stderr` 등)도 함께 표시됩니다. `timeout`이면 마지막 초기화 단계
+(`gsmtc_stage: script_start`/`init_addtype`/`init_type`/`init_request`)도
+같이 보이므로, 어느 단계에서 멈췄는지 알 수 있습니다.
 참고로 GSMTC 세션이 잡히는 환경에서는 브라우저 재생 세션이 소스 구분 없이
 감지되므로, 일반 YouTube 영상도 세션이 등록되면 감지될 수 있습니다.
 세션이 안 잡히는 환경에서는 위 설정 토글이 창 제목 경로의 감지 여부를 정합니다.

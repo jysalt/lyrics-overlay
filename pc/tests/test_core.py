@@ -720,7 +720,17 @@ class MediaSessionHardeningTest(unittest.TestCase):
         # Add-Type/매니저 초기화는 함수 안에 한 번만 있고 폴링마다 반복 안 함
         self.assertEqual(script.count("Add-Type"), 1)
         self.assertEqual(script.count("RequestAsync"), 1)
-        self.assertIn("Initialize-Gsmtc | Out-Null", script)
+        # 루프 진입 전 중복 초기화 금지: 실패 시 5초 대기가 두 번 겹쳐
+        # 첫 조회 타임아웃을 다 태운다. 초기화는 첫 요청 때 1회만.
+        self.assertNotIn("Initialize-Gsmtc | Out-Null", script)
+        # 단계별 stderr 진단: 타임아웃 시 멈춘 단계가 진단에 남는다
+        for stage in ("script_start", "init_addtype", "init_type",
+                      "init_request", "init_done"):
+            self.assertIn(stage, script)
+        self.assertIn("gsmtc_stage", script)
+        # STA 교착 방지: 단발/상주 호출 모두 -MTA
+        source = Path(media_session.__file__).read_text(encoding="utf-8")
+        self.assertEqual(source.count('"-MTA"'), 2)
         # 무기한 대기가 없어야 한다 (세션별 타임아웃)
         self.assertNotIn("Wait(-1)", script)
         self.assertIn("Wait($timeoutMs)", script)
@@ -854,6 +864,23 @@ class MediaSessionHardeningTest(unittest.TestCase):
         self.assertIsNone(reader.read_all(timeout_sec=1.0))
         self.assertIn("exit_code", reader.last_error)
         self.assertIn("3", reader.last_error)
+
+    def test_timeout_drains_stderr_before_close(self):
+        # 타임아웃 직후 close 전에 stderr 단계 표시를 회수해 진단에 싣는다
+        import threading
+        import time as time_mod
+        from media_session import MediaSessionReader
+        reader = MediaSessionReader()
+        reader._proc = self._fake_proc("[]\n", delay=0.5)
+
+        def late_stderr():
+            time_mod.sleep(0.1)
+            reader._stderr_tail = "gsmtc_stage: init_request"
+
+        threading.Thread(target=late_stderr, daemon=True).start()
+        self.assertIsNone(reader.read_all(timeout_sec=0.05))
+        self.assertIn("timeout", reader.last_error)
+        self.assertIn("init_request", reader.last_error)
 
     def test_close_waits_and_closes_pipes(self):
         from media_session import MediaSessionReader
