@@ -32,6 +32,9 @@ class Detection:
     playing: bool
     raw_title: str = ""
     foreground: bool = False
+    # 트레이 등으로 숨은 창(SW_HIDE: 안 보이고 최소화 상태도 아님)에서
+    # 온 감지인지. 제목이 낡았을 수 있어 보이는 창보다 순위를 낮춘다.
+    hidden: bool = False
 
 
 # 우선순위: 낮을수록 먼저 선택
@@ -210,6 +213,8 @@ def choose_detection(detections: list[Detection], current=None) -> Detection | N
         key=lambda d: (
             0 if d.playing else 1,
             0 if d.foreground else 1,
+            # 트레이로 숨은 창의 제목은 낡았을 수 있어 보이는 창을 먼저 본다.
+            0 if not d.hidden else 1,
             _PRIORITY.get(d.source, 9),
         ),
     )[0]
@@ -260,8 +265,11 @@ def _declare_win32_signatures(user32, kernel32, enum_proc_type) -> None:
     kernel32.CloseHandle.restype = wintypes.BOOL
 
 
-def list_window_titles() -> list[tuple[str, str, bool]]:
-    """[(창 제목, 프로세스 파일명, 포그라운드 여부)]. 실패/비Windows면 []."""
+def list_window_titles() -> list[tuple[str, str, bool, bool]]:
+    """[(창 제목, 프로세스 파일명, 포그라운드 여부, 숨은 창 여부)].
+
+    실패/비Windows면 [].
+    """
     if sys.platform != "win32":
         return []
     try:
@@ -273,7 +281,7 @@ def list_window_titles() -> list[tuple[str, str, bool]]:
         enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
         _declare_win32_signatures(user32, kernel32, enum_proc)
         foreground = user32.GetForegroundWindow()
-        results: list[tuple[str, str, bool]] = []
+        results: list[tuple[str, str, bool, bool]] = []
 
         def process_name(hwnd) -> str:
             pid = wintypes.DWORD(0)
@@ -303,10 +311,13 @@ def list_window_titles() -> list[tuple[str, str, bool]]:
         def callback(hwnd, _lparam):
             # 창 하나에서 오류가 나도 열거 전체가 중단되면 안 된다.
             try:
-                # 최소화된 창도 포함한다. 음악 창을 최소화해 두면
-                # 포커스해야만 감지되는 것처럼 보일 수 있다.
-                if not user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd):
-                    return True
+                # 가시성으로 거르지 않는다. 최소화한 창은 IsIconic이지만,
+                # 트레이로 내리는 앱(Spotify 등)은 SW_HIDE라 보이지도 않고
+                # 최소화 상태도 아니라서 여기서 걸러지면 재생 중이어도
+                # 감지가 끊긴다. 제목 규칙이 구체적이라 숨은 창까지 봐도
+                # 오탐은 적고, 숨은 창은 순위만 낮춰 낡은 제목을 피한다.
+                hidden = (not user32.IsWindowVisible(hwnd)
+                          and not user32.IsIconic(hwnd))
                 length = user32.GetWindowTextLengthW(hwnd)
                 if length <= 0:
                     return True
@@ -314,7 +325,8 @@ def list_window_titles() -> list[tuple[str, str, bool]]:
                 user32.GetWindowTextW(hwnd, buf, length + 1)
                 title = buf.value.strip()
                 if title:
-                    results.append((title, process_name(hwnd), hwnd == foreground))
+                    results.append((title, process_name(hwnd),
+                                    hwnd == foreground, hidden))
             except Exception:
                 pass
             return True
@@ -331,7 +343,7 @@ def ignored_youtube_title(titles) -> str:
     "재생 중인데 왜 감지가 안 되지?"의 가장 흔한 원인이 이 경우라,
     설정 창 진단 표시에 쓴다. (순수 함수)
     """
-    for title, _proc, _fg in titles:
+    for title, *_rest in titles:
         text = _NOTIFICATION_PREFIX_RE.sub("", (title or "").strip()).strip()
         if _YOUTUBE_MUSIC_RE.match(text):
             continue
@@ -371,15 +383,24 @@ def detect_with_diagnosis(include_youtube: bool = False,
     if titles is None:
         titles = list_window_titles()
     detections = []
-    for title, proc, is_foreground in titles:
+    for entry in titles:
+        # 옛 3-튜플(숨은 창 여부 없음)도 받아준다.
+        title, proc, is_foreground = entry[0], entry[1], entry[2]
+        is_hidden = bool(entry[3]) if len(entry) > 3 else False
         try:
             detection = parse_window_title(title, proc,
                                            include_youtube=include_youtube)
         except Exception:
             continue  # 제목 하나가 이상해도 나머지 창 감지는 계속한다
-        if detection is not None:
-            detection.foreground = is_foreground
-            detections.append(detection)
+        if detection is None:
+            continue
+        # 숨은 창의 일시정지/대기 제목은 낡은 상태일 수 있어 근거로 쓰지
+        # 않는다. 숨은 창은 재생 중 곡 제목일 때만 감지로 인정한다.
+        if is_hidden and not detection.playing:
+            continue
+        detection.foreground = is_foreground
+        detection.hidden = is_hidden
+        detections.append(detection)
     chosen = choose_detection(detections, current=current)
     return chosen, window_diagnosis(titles, chosen, include_youtube)
 

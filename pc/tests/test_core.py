@@ -191,6 +191,23 @@ class DetectParseTest(unittest.TestCase):
         chosen = detect_mod.choose_detection([spotify, youtube], current=other)
         self.assertEqual(chosen.source, "youtube_music")
 
+    def test_hidden_window_still_detected_but_ranked_last(self):
+        # 트레이로 내린 창(SW_HIDE)은 보이지도, 최소화 상태도 아니다.
+        # 그래도 재생 중 곡 제목이면 감지돼야 창을 내려도 안 끊긴다.
+        titles = [("A - One", "Spotify.exe", False, True)]
+        detection, _ = detect_mod.detect_with_diagnosis(titles=titles)
+        self.assertIsNotNone(detection)
+        self.assertTrue(detection.playing)
+        self.assertTrue(detection.hidden)
+        # 보이는 창이 있으면 낡았을 수 있는 숨은 창보다 먼저 고른다.
+        titles.append(("B - Two - YouTube Music", "chrome.exe", False, False))
+        detection, _ = detect_mod.detect_with_diagnosis(titles=titles)
+        self.assertEqual(detection.source, "youtube_music")
+        # 숨은 창의 대기 제목은 낡은 상태일 수 있어 감지로 쓰지 않는다.
+        detection, _ = detect_mod.detect_with_diagnosis(
+            titles=[("Spotify", "Spotify.exe", False, True)])
+        self.assertIsNone(detection)
+
     def test_win32_signatures_declared(self):
         # 64비트에서 HWND/HANDLE이 잘리지 않게 argtypes/restype가 선언돼야 한다.
         import ctypes
