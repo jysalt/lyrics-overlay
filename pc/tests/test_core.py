@@ -1279,3 +1279,55 @@ class AllSessionsTest(unittest.TestCase):
         self.assertIn("재생 중 1개", bandi_pc.media_diagnosis(playing))
         # 일반 YouTube 감지는 기본 꺼짐 (opt-in).
         self.assertFalse(bandi_pc.DEFAULT_CONFIG["detect_youtube"])
+
+
+class AutostartTrayIconTest(unittest.TestCase):
+    def test_defaults_off_and_config_roundtrip(self):
+        import bandi_pc
+        self.assertFalse(bandi_pc.DEFAULT_CONFIG["autostart"])
+        self.assertFalse(bandi_pc.DEFAULT_CONFIG["close_to_tray"])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            self.assertFalse(bandi_pc.load_config(path)["autostart"])
+            path.write_text(json.dumps(
+                {"autostart": True, "close_to_tray": True}), encoding="utf-8")
+            config = bandi_pc.load_config(path)
+            self.assertTrue(config["autostart"])
+            self.assertTrue(config["close_to_tray"])
+
+    def test_autostart_command_quoting(self):
+        import bandi_pc
+        # exe 빌드: 실행 파일만. 소스 실행: 인터프리터 + 스크립트.
+        self.assertEqual(
+            bandi_pc.autostart_command(
+                r"C:\Users\a b\bandi-gasa-pc.exe", "ignored", True),
+            r'"C:\Users\a b\bandi-gasa-pc.exe"')
+        self.assertEqual(
+            bandi_pc.autostart_command(
+                r"C:\Python\pythonw.exe", r"C:\a b\bandi_pc.py", False),
+            r'"C:\Python\pythonw.exe" "C:\a b\bandi_pc.py"')
+
+    def test_close_action(self):
+        import bandi_pc
+        self.assertEqual(bandi_pc.close_action(True, True), "tray")
+        # 트레이를 못 만들면 숨긴 뒤 다시 열 방법이 없어 종료로 폴백.
+        self.assertEqual(bandi_pc.close_action(True, False), "quit")
+        self.assertEqual(bandi_pc.close_action(False, True), "quit")
+
+    def test_icon_file_and_workflow(self):
+        import bandi_pc
+        icon = Path(__file__).resolve().parent.parent / "bandi.ico"
+        self.assertTrue(icon.exists())
+        # ICO 헤더: reserved(0) + type(1=icon)
+        self.assertEqual(icon.read_bytes()[:4], b"\x00\x00\x01\x00")
+        self.assertEqual(bandi_pc.bundled_icon_path().name, "bandi.ico")
+        workflow = (Path(__file__).resolve().parents[2]
+                    / ".github" / "workflows" / "build-pc-exe.yml")
+        text = workflow.read_text(encoding="utf-8")
+        self.assertIn("--icon pc/bandi.ico", text)
+        self.assertIn('--add-data "pc/bandi.ico;."', text)
+
+    def test_ai_studio_api_key_url(self):
+        import bandi_pc
+        self.assertEqual(bandi_pc.AI_STUDIO_API_KEY_URL,
+                         "https://aistudio.google.com/apikey")

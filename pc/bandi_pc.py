@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import webbrowser
 from pathlib import Path
 from tkinter import font as tkfont
 from tkinter import ttk
@@ -59,6 +60,8 @@ DEFAULT_CONFIG = {
     # 일반 YouTube 영상까지 감지할지. 기본은 끔 (노래 감상용이 아닌
     # 영상까지 가사를 찾으려 들 수 있어 사용자가 켠 경우에만).
     "detect_youtube": False,
+    "autostart": False,       # 윈도우 시작 시 자동 실행 (HKCU Run 등록과 연동)
+    "close_to_tray": False,   # 닫기(X) 시 종료 대신 시스템 트레이로 최소화
     "font_size": 16,
     "font_size_touched": False,
     "alpha": 0.85,
@@ -141,6 +144,259 @@ def overlay_exstyle(style: int, click_through: bool) -> int:
     else:
         style &= ~WS_EX_TRANSPARENT
     return style
+
+
+# Gemini API 키 발급/복사 페이지 (설정 화면 링크)
+AI_STUDIO_API_KEY_URL = "https://aistudio.google.com/apikey"
+
+# 윈도우 시작 시 자동 실행: HKCU Run 키에 이 이름으로 등록한다.
+AUTOSTART_VALUE_NAME = "반디가사 PC"
+AUTOSTART_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def bundled_icon_path() -> Path:
+    """모바일 앱과 같은 아이콘(bandi.ico) 경로.
+
+    exe(PyInstaller onefile)에서는 --add-data로 넣은 파일이 _MEIPASS 아래
+    풀리고, 소스 실행에서는 이 파일 옆 pc/bandi.ico를 쓴다.
+    """
+    base = getattr(sys, "_MEIPASS", None)
+    if base:
+        return Path(base) / "bandi.ico"
+    return Path(__file__).resolve().parent / "bandi.ico"
+
+
+def autostart_command(executable: str, script_path: str, frozen: bool) -> str:
+    """HKCU Run에 등록할 실행 명령. (순수 함수)
+
+    exe로 빌드된 경우 실행 파일 자체를, 소스 실행이면 파이썬 인터프리터에
+    스크립트 경로를 넘긴다. 공백 있는 경로가 깨지지 않게 항상 따옴표로 감싼다.
+    """
+    if frozen:
+        return f'"{executable}"'
+    return f'"{executable}" "{script_path}"'
+
+
+def _current_autostart_command() -> str:
+    return autostart_command(sys.executable, str(Path(__file__).resolve()),
+                             bool(getattr(sys, "frozen", False)))
+
+
+def autostart_registered() -> bool | None:
+    """자동 실행이 레지스트리에 등록돼 있는지. 확인 불가(비Windows 등)면 None."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_RUN_KEY) as key:
+            winreg.QueryValueEx(key, AUTOSTART_VALUE_NAME)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+
+
+def set_autostart(enabled: bool) -> bool:
+    """HKCU Run 등록/해제. 성공하면 True. (관리자 권한 불필요)"""
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, AUTOSTART_RUN_KEY) as key:
+            if enabled:
+                winreg.SetValueEx(key, AUTOSTART_VALUE_NAME, 0, winreg.REG_SZ,
+                                  _current_autostart_command())
+            else:
+                try:
+                    winreg.DeleteValue(key, AUTOSTART_VALUE_NAME)
+                except FileNotFoundError:
+                    pass
+        return True
+    except OSError:
+        return False
+
+
+def close_action(close_to_tray: bool, tray_available: bool) -> str:
+    """닫기(X) 버튼 동작: "tray"(트레이로 숨김) / "quit"(종료). (순수 함수)
+
+    트레이 아이콘을 만들 수 없는 환경에서는 숨기면 다시 열 방법이 없으므로
+    종료로 폴백한다.
+    """
+    return "tray" if close_to_tray and tray_available else "quit"
+
+
+class TrayIcon:
+    """시스템 트레이 아이콘 (ctypes Shell_NotifyIcon, 외부 패키지 없음).
+
+    숨은 Tk 창의 WNDPROC를 서브클래싱해 콜백(더블클릭/우클릭)을 받는다.
+    콜백은 Tk 메시지 루프와 같은 스레드에서 오므로, 실제 동작은
+    root.after(0, ...)로 미뤄 Tk 재진입을 피한다.
+    - 더블클릭: on_open
+    - 우클릭 메뉴: 열기(on_open) / 종료(on_quit)
+    """
+
+    _WM_TRAYICON = 0x0400 + 1  # WM_APP + 1
+    _WM_LBUTTONDBLCLK = 0x0203
+    _WM_RBUTTONUP = 0x0205
+    _MENU_OPEN = 1
+    _MENU_QUIT = 2
+
+    def __init__(self, root: tk.Tk, icon_path: Path, on_open, on_quit):
+        import ctypes
+        from ctypes import wintypes
+
+        self._ctypes = ctypes
+        self.root = root
+        self.on_open = on_open
+        self.on_quit = on_quit
+        self._removed = False
+
+        user32 = ctypes.windll.user32
+        shell32 = ctypes.windll.shell32
+        self._user32 = user32
+        self._shell32 = shell32
+
+        class NOTIFYICONDATAW(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("hWnd", wintypes.HWND),
+                ("uID", wintypes.UINT),
+                ("uFlags", wintypes.UINT),
+                ("uCallbackMessage", wintypes.UINT),
+                ("hIcon", wintypes.HICON),
+                ("szTip", wintypes.WCHAR * 128),
+                ("dwState", wintypes.DWORD),
+                ("dwStateMask", wintypes.DWORD),
+                ("szInfo", wintypes.WCHAR * 256),
+                ("uTimeoutOrVersion", wintypes.UINT),
+                ("szInfoTitle", wintypes.WCHAR * 64),
+                ("dwInfoFlags", wintypes.DWORD),
+                ("guidItem", ctypes.c_byte * 16),
+                ("hBalloonIcon", wintypes.HICON),
+            ]
+
+        self._nid_type = NOTIFYICONDATAW
+
+        # 콜백을 받을 숨은 창. 제어 창을 서브클래싱하면 Tk 동작과 얽히므로 분리.
+        self._window = tk.Toplevel(root)
+        self._window.withdraw()
+        self._window.update_idletasks()
+        hwnd = user32.GetParent(self._window.winfo_id()) or self._window.winfo_id()
+        self._hwnd = hwnd
+
+        wndproc_type = ctypes.WINFUNCTYPE(
+            ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT,
+            wintypes.WPARAM, wintypes.LPARAM)
+        self._wndproc = wndproc_type(self._on_message)  # 참조 유지 필수
+        get_long = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+        set_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+        self._set_long = set_long
+        get_long.argtypes = [wintypes.HWND, ctypes.c_int]
+        get_long.restype = ctypes.c_ssize_t
+        set_long.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+        set_long.restype = ctypes.c_ssize_t
+        user32.CallWindowProcW.argtypes = [
+            ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT,
+            wintypes.WPARAM, wintypes.LPARAM]
+        user32.CallWindowProcW.restype = ctypes.c_ssize_t
+        self._orig_wndproc = get_long(hwnd, -4)  # GWLP_WNDPROC
+        set_long(hwnd, -4, ctypes.cast(self._wndproc, ctypes.c_void_p).value)
+
+        # 탐색기 재시작 시 트레이 아이콘이 사라지므로 다시 등록한다.
+        self._taskbar_created_msg = user32.RegisterWindowMessageW("TaskbarCreated")
+
+        self._hicon = self._load_icon(icon_path)
+        self._add_icon()
+
+    def _load_icon(self, icon_path: Path):
+        ctypes = self._ctypes
+        user32 = self._user32
+        user32.LoadImageW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p,
+                                      ctypes.c_uint, ctypes.c_int,
+                                      ctypes.c_int, ctypes.c_uint]
+        user32.LoadImageW.restype = ctypes.c_void_p
+        # IMAGE_ICON=1, LR_LOADFROMFILE=0x10, LR_DEFAULTSIZE=0x40
+        hicon = user32.LoadImageW(None, str(icon_path), 1, 0, 0, 0x10 | 0x40)
+        if not hicon:  # 아이콘 파일이 없으면 기본 아이콘으로 폴백
+            user32.LoadIconW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            user32.LoadIconW.restype = ctypes.c_void_p
+            hicon = user32.LoadIconW(None, ctypes.c_void_p(32512))  # IDI_APPLICATION
+        return hicon
+
+    def _notify_data(self):
+        nid = self._nid_type()
+        nid.cbSize = self._ctypes.sizeof(nid)
+        nid.hWnd = self._hwnd
+        nid.uID = 1
+        nid.uFlags = 0x01 | 0x02 | 0x04  # NIF_MESSAGE | NIF_ICON | NIF_TIP
+        nid.uCallbackMessage = self._WM_TRAYICON
+        nid.hIcon = self._hicon
+        nid.szTip = "반디가사 PC"
+        return nid
+
+    def _add_icon(self) -> bool:
+        # NIM_ADD = 0
+        return bool(self._shell32.Shell_NotifyIconW(
+            0, self._ctypes.byref(self._notify_data())))
+
+    def _on_message(self, hwnd, msg, wparam, lparam):
+        try:
+            if msg == self._WM_TRAYICON:
+                if lparam == self._WM_LBUTTONDBLCLK:
+                    self.root.after(0, self.on_open)
+                elif lparam == self._WM_RBUTTONUP:
+                    self._show_menu()
+                return 0
+            if msg == self._taskbar_created_msg and not self._removed:
+                self._add_icon()
+                return 0
+        except Exception:
+            pass
+        return self._user32.CallWindowProcW(
+            self._orig_wndproc, hwnd, msg, wparam, lparam)
+
+    def _show_menu(self) -> None:
+        user32 = self._user32
+        menu = user32.CreatePopupMenu()
+        if not menu:
+            return
+        try:
+            # MF_STRING = 0
+            user32.AppendMenuW(menu, 0, self._MENU_OPEN, "열기")
+            user32.AppendMenuW(menu, 0, self._MENU_QUIT, "종료")
+            point = self._ctypes.wintypes.POINT()
+            user32.GetCursorPos(self._ctypes.byref(point))
+            # 메뉴가 포커스를 잃으면 닫히도록 먼저 포그라운드로 올린다.
+            user32.SetForegroundWindow(self._hwnd)
+            # TPM_RIGHTBUTTON=0x2 | TPM_RETURNCMD=0x100
+            chosen = user32.TrackPopupMenu(
+                menu, 0x2 | 0x100, point.x, point.y, 0, self._hwnd, None)
+            user32.PostMessageW(self._hwnd, 0, 0, 0)  # WM_NULL (메뉴 닫힘 정리)
+        finally:
+            user32.DestroyMenu(menu)
+        if chosen == self._MENU_OPEN:
+            self.root.after(0, self.on_open)
+        elif chosen == self._MENU_QUIT:
+            self.root.after(0, self.on_quit)
+
+    def remove(self) -> None:
+        if self._removed:
+            return
+        self._removed = True
+        try:
+            # NIM_DELETE = 2
+            self._shell32.Shell_NotifyIconW(
+                2, self._ctypes.byref(self._notify_data()))
+        except Exception:
+            pass
+        try:
+            self._set_long(self._hwnd, -4, self._orig_wndproc)
+            if self._hicon:
+                self._user32.DestroyIcon(self._hicon)
+            self._window.destroy()
+        except Exception:
+            pass
 
 
 def clamp_alpha(value) -> float:
@@ -459,6 +715,13 @@ class BandiPC:
         self.root.after(TICK_INTERVAL_MS, self._tick)
         self.root.after(0, self._poll_detection)  # 첫 감지는 바로 (초기 지연 제거)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.tray: TrayIcon | None = None
+        self._apply_window_icon()
+        if self.config.get("close_to_tray"):
+            self._ensure_tray()
+        if self.config.get("autostart"):
+            # exe를 옮긴 경우에도 현재 경로로 다시 등록해 자가 복구한다.
+            set_autostart(True)
 
     # ------------------------------------------------------------------ 설정
     @property
@@ -563,6 +826,26 @@ class BandiPC:
         ttk.Checkbutton(frame, text="일반 YouTube 영상도 감지 (기본 끔)",
                         variable=self.detect_youtube_var,
                         command=self._on_auto_detect_toggle).pack(anchor="w", **pad)
+        # 자동 실행 체크 상태는 레지스트리가 진실이다 (설정 파일과 어긋나면
+        # 실제 등록 여부를 보여준다). 확인 불가하면 설정값을 쓴다.
+        registered = autostart_registered()
+        self.autostart_var = tk.BooleanVar(
+            value=bool(self.config.get("autostart")) if registered is None
+            else registered)
+        autostart_check = ttk.Checkbutton(
+            frame, text="윈도우 시작 시 자동 실행", variable=self.autostart_var,
+            command=self._on_autostart_toggle)
+        autostart_check.pack(anchor="w", **pad)
+        self.close_to_tray_var = tk.BooleanVar(
+            value=bool(self.config.get("close_to_tray")))
+        tray_check = ttk.Checkbutton(
+            frame, text="닫기 시 시스템 트레이로 최소화",
+            variable=self.close_to_tray_var,
+            command=self._on_close_to_tray_toggle)
+        tray_check.pack(anchor="w", **pad)
+        if sys.platform != "win32":
+            autostart_check.state(["disabled"])
+            tray_check.state(["disabled"])
         # 감지가 안 될 때 이유를 바로 볼 수 있게 진단 한 줄을 보여준다.
         self.diagnosis_var = tk.StringVar(value="")
         ttk.Label(frame, textvariable=self.diagnosis_var, style="Muted.TLabel",
@@ -632,6 +915,13 @@ class BandiPC:
         ttk.Entry(gemini, textvariable=self.model_var, width=40).grid(row=1, column=1, pady=2)
         ttk.Button(frame, text="API 키/모델 저장하고 다시 번역", style="Accent.TButton",
                    command=self._save_gemini_settings).pack(anchor="w", **pad)
+        api_key_link = ttk.Label(
+            frame, text="Google AI Studio에서 API 키 발급/복사하기 ↗",
+            foreground=UI_ACCENT_DARK, cursor="hand2",
+            font=(self.font_family, 10, "underline"))
+        api_key_link.pack(anchor="w", **pad)
+        api_key_link.bind(
+            "<Button-1>", lambda _e: webbrowser.open(AI_STUDIO_API_KEY_URL))
         env_note = ("환경변수 GEMINI_API_KEY가 설정되어 있어 그 키를 사용 중이에요."
                     if os.environ.get("GEMINI_API_KEY", "").strip()
                     else "키는 이 PC의 설정 파일에만 저장돼요. 환경변수 GEMINI_API_KEY도 쓸 수 있어요.")
@@ -940,6 +1230,8 @@ class BandiPC:
             "click_through": bool(self.click_through_var.get()),
             "auto_detect": bool(self.auto_detect_var.get()),
             "detect_youtube": bool(self.detect_youtube_var.get()),
+            "autostart": bool(self.autostart_var.get()),
+            "close_to_tray": bool(self.close_to_tray_var.get()),
             "font_size": int(self.font_size_var.get()),
             "font_size_touched": bool(self.config.get("font_size_touched")),
             "alpha": round(clamp_alpha(self.alpha_var.get()), 2),
@@ -1487,7 +1779,70 @@ class BandiPC:
         if changed:
             self._place_overlay()
 
+    # ------------------------------------------------------- 자동 실행/트레이
+    def _apply_window_icon(self) -> None:
+        """제어 창 아이콘을 모바일 앱과 같은 아이콘으로 바꾼다."""
+        icon = bundled_icon_path()
+        if icon.exists():
+            try:
+                self.root.iconbitmap(str(icon))
+            except tk.TclError:
+                pass
+
+    def _ensure_tray(self) -> bool:
+        """트레이 아이콘 생성. 이미 있거나 만들 수 없으면 그 여부를 반환."""
+        if self.tray is not None:
+            return True
+        if sys.platform != "win32":
+            return False
+        try:
+            self.tray = TrayIcon(self.root, bundled_icon_path(),
+                                 on_open=self._show_control_window,
+                                 on_quit=self._quit)
+            return True
+        except Exception:
+            self.tray = None
+            return False
+
+    def _remove_tray(self) -> None:
+        if self.tray is not None:
+            self.tray.remove()
+            self.tray = None
+
+    def _on_autostart_toggle(self) -> None:
+        enabled = bool(self.autostart_var.get())
+        if not set_autostart(enabled):
+            self.autostart_var.set(not enabled)  # 실패하면 체크를 되돌린다
+            self._set_status("자동 실행 설정을 바꾸지 못했어요.")
+            return
+        self._collect_config()
+        self._save_config()
+        self._set_status("윈도우 시작 시 자동으로 실행돼요." if enabled
+                         else "자동 실행을 껐어요.")
+
+    def _on_close_to_tray_toggle(self) -> None:
+        if self.close_to_tray_var.get():
+            if not self._ensure_tray():
+                self.close_to_tray_var.set(False)
+                self._set_status("트레이 아이콘을 만들 수 없어요.")
+                return
+        else:
+            self._remove_tray()
+        self._collect_config()
+        self._save_config()
+
     def _on_close(self) -> None:
+        """닫기(X): 트레이 최소화 켜짐이면 제어 창만 숨기고 자막은 계속 표시."""
+        tray_available = self._ensure_tray() if self.close_to_tray_var.get() else False
+        if close_action(bool(self.close_to_tray_var.get()), tray_available) == "tray":
+            self._collect_config()
+            self._save_config()
+            self.root.withdraw()
+            return
+        self._quit()
+
+    def _quit(self) -> None:
+        self._remove_tray()
         self.media_reader.close()
         self._collect_config()
         self._save_config()
