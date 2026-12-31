@@ -843,6 +843,9 @@ class WinRTMediaSessionTest(unittest.TestCase):
         text = workflow.read_text(encoding="utf-8")
         self.assertIn("winrt-Windows.Media.Control", text)
         self.assertIn("winrt-Windows.Foundation", text)
+        self.assertIn("winrt-Windows.Foundation.Collections", text)
+        self.assertIn("winrt-Windows.Media", text)
+        self.assertIn("winrt-Windows.Storage.Streams", text)
         self.assertIn("--collect-all winrt", text)
 
 
