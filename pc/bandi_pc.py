@@ -69,7 +69,7 @@ DEFAULT_CONFIG = {
     "overlay_bottom": None,
 }
 
-DETECT_INTERVAL_MS = 700
+DETECT_INTERVAL_MS = 1200  # 창 제목 감지(백업 경로). 위치 싱크는 GSMTC가 담당
 MEDIA_POLL_SEC = 2.0  # GSMTC 실제 재생 위치 폴링
 TICK_INTERVAL_MS = 200
 ABSENCE_PAUSE_SEC = 15.0  # 감지 창이 사라진 지 이만큼 지나면 시계 일시정지
@@ -167,6 +167,8 @@ class BandiPC:
         self.paused_by_absence = False
         self.last_seen_at = 0.0
         self.last_line_index = -2  # 강제 갱신용 센티넬
+        self._last_position_text = None  # UI 틱에서 값 바뀔 때만 갱신
+        self._last_pause_text = None
         self.result_queue: queue.Queue = queue.Queue()
 
         families = set(tkfont.families(root))
@@ -181,7 +183,10 @@ class BandiPC:
         self._set_status(self._initial_status())
 
         self.media_queue: queue.Queue = queue.Queue()
-        threading.Thread(target=self._media_poll_loop, daemon=True).start()
+        self.media_reader = media_mod.MediaSessionReader()
+        # 폴링 스레드는 여기서 딱 1개만 만든다. (_tick에서 만들면 0.2초마다 늘어남)
+        threading.Thread(target=self._media_poll_loop, daemon=True,
+                         name="media-poll").start()
         self.root.after(TICK_INTERVAL_MS, self._tick)
         self.root.after(300, self._poll_detection)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -688,7 +693,7 @@ class BandiPC:
     # ------------------------------------------------------- 미디어 세션(GSMTC)
     def _media_poll_loop(self) -> None:
         while True:
-            session = media_mod.read_media_session()
+            session = self.media_reader.read()
             self.media_queue.put(session)
             time.sleep(MEDIA_POLL_SEC)
 
@@ -888,44 +893,50 @@ class BandiPC:
         position = self.clock.position_ms()
         state = "재생 중" if self.clock.playing else "정지"
         total = f" / {format_ms(self.lines[-1].time_ms)}" if self.lines else ""
-        self.position_var.set(f"{format_ms(position)}{total} · {state}")
-        self.pause_button.configure(
-            text="재개 (Space)" if not self.clock.playing and self.track else "일시정지 (Space)")
+        position_text = f"{format_ms(position)}{total} · {state}"
+        if position_text != self._last_position_text:
+            self._last_position_text = position_text
+            self.position_var.set(position_text)
+        pause_text = ("재개 (Space)" if not self.clock.playing and self.track
+                      else "일시정지 (Space)")
+        if pause_text != self._last_pause_text:
+            self._last_pause_text = pause_text
+            self.pause_button.configure(text=pause_text)
 
         index = find_active_index(self.lines, position) if self.lines else -1
         if index != self.last_line_index:
             self.last_line_index = index
             self._render_line(index)
-        self.media_queue: queue.Queue = queue.Queue()
-        threading.Thread(target=self._media_poll_loop, daemon=True).start()
         self.root.after(TICK_INTERVAL_MS, self._tick)
 
     def _render_line(self, index: int) -> None:
         if self.track is None:
-            self.label_original.configure(text="반디가사 PC")
-            self.label_translation.configure(text=self.status_note)
-            self.label_pronunciation.configure(text="")
+            texts = ("반디가사 PC", self.status_note, "")
         elif not self.lines:
             label = (f"♪ {self.track.artist} - {self.track.title}"
                      if self.track.artist else f"♪ {self.track.title}")
-            self.label_original.configure(text=label)
-            self.label_translation.configure(text=self.status_note)
-            self.label_pronunciation.configure(text="")
+            texts = (label, self.status_note, "")
         elif index < 0:
             label = (f"♪ {self.track.artist} - {self.track.title}"
                      if self.track.artist else f"♪ {self.track.title}")
-            self.label_original.configure(text=label)
-            self.label_translation.configure(text=self.status_note if "번역 중" in self.status_note else "")
-            self.label_pronunciation.configure(text="")
+            texts = (label,
+                     self.status_note if "번역 중" in self.status_note else "", "")
         else:
             line = self.lines[index]
-            self.label_original.configure(text=line.text)
             # 번역이 원문과 같으면(한국어 곡) 중복 표시하지 않는다.
-            self.label_translation.configure(text="" if line.ko == line.text else line.ko)
-            self.label_pronunciation.configure(text=line.pron)
-        self._place_overlay()
+            texts = (line.text, "" if line.ko == line.text else line.ko, line.pron)
+        changed = False
+        for label, text in zip(
+                (self.label_original, self.label_translation,
+                 self.label_pronunciation), texts):
+            if label.cget("text") != text:
+                label.configure(text=text)
+                changed = True
+        if changed:
+            self._place_overlay()
 
     def _on_close(self) -> None:
+        self.media_reader.close()
         self._collect_config()
         self._save_config()
         self.root.destroy()

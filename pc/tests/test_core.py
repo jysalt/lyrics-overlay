@@ -313,3 +313,14 @@ class MediaSessionTest(unittest.TestCase):
         from media_session import parse_session_json
         s = parse_session_json('{"title":"A","artist":"","status":"Paused","position_ms":5000}')
         self.assertFalse(s.playing)
+
+
+class MediaSessionReaderTest(unittest.TestCase):
+    def test_reader_safe_off_windows_and_close_idempotent(self):
+        import sys
+        from media_session import MediaSessionReader
+        reader = MediaSessionReader()
+        if sys.platform != "win32":
+            self.assertIsNone(reader.read())
+        reader.close()
+        reader.close()  # 두 번 닫아도 오류 없음

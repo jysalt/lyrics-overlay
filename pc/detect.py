@@ -172,6 +172,10 @@ def choose_detection(detections: list[Detection]) -> Detection | None:
 # Windows 창 열거 (ctypes, Windows에서만 동작)
 # --------------------------------------------------------------------------
 
+# PID -> 프로세스 파일명 캐시. 창 열거 때마다 OpenProcess를 반복하지 않는다.
+_PROCESS_NAME_CACHE: dict[int, str] = {}
+
+
 def list_window_titles() -> list[tuple[str, str, bool]]:
     """[(창 제목, 프로세스 파일명, 포그라운드 여부)]. 실패/비Windows면 []."""
     if sys.platform != "win32":
@@ -190,6 +194,9 @@ def list_window_titles() -> list[tuple[str, str, bool]]:
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
             if not pid.value:
                 return ""
+            cached = _PROCESS_NAME_CACHE.get(pid.value)
+            if cached:
+                return cached
             # PROCESS_QUERY_LIMITED_INFORMATION
             handle = kernel32.OpenProcess(0x1000, False, pid.value)
             if not handle:
@@ -198,7 +205,11 @@ def list_window_titles() -> list[tuple[str, str, bool]]:
                 buf = ctypes.create_unicode_buffer(1024)
                 size = wintypes.DWORD(len(buf))
                 if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
-                    return buf.value.replace("\\", "/").rsplit("/", 1)[-1]
+                    name = buf.value.replace("\\", "/").rsplit("/", 1)[-1]
+                    if len(_PROCESS_NAME_CACHE) > 512:
+                        _PROCESS_NAME_CACHE.clear()
+                    _PROCESS_NAME_CACHE[pid.value] = name
+                    return name
                 return ""
             finally:
                 kernel32.CloseHandle(handle)

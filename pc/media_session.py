@@ -5,8 +5,10 @@ GSMTC(GlobalSystemMediaTransportControls)는 브라우저(YouTube Music),
 Spotify 등이 등록하는 실제 재생 위치/상태를 제공한다.
 
 WinRT를 ctypes COM으로 직접 부르는 건 취약해서, Windows에 기본 포함된
-PowerShell의 WinRT 프로젝션으로 읽는다. 실패하면 None을 돌려줘
-호출 쪽이 창 제목 감지로 폴백한다. 외부 패키지는 필요 없다.
+PowerShell의 WinRT 프로젝션으로 읽는다. 폴링마다 PowerShell을 새로 띄우면
+.NET/WinRT 로드 비용이 반복되므로, MediaSessionReader가 프로세스 1개를
+상주시켜 stdin 한 줄 요청 → stdout 한 줄 JSON 응답으로 재사용한다.
+실패하면 None을 돌려줘 호출 쪽이 창 제목 감지로 폴백한다. 외부 패키지는 필요 없다.
 """
 
 from __future__ import annotations
@@ -14,9 +16,11 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import threading
 from dataclasses import dataclass
 
-_PS_SCRIPT = r"""
+_PS_FUNCTION = r"""
+function Get-SessionJson {
 $ErrorActionPreference = 'Stop'
 try {
   Add-Type -AssemblyName System.Runtime.WindowsRuntime
@@ -32,7 +36,7 @@ try {
   [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,Windows.Media.Control,ContentType=WindowsRuntime] | Out-Null
   $manager = Await ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
   $session = $manager.GetCurrentSession()
-  if ($null -eq $session) { '{}'; exit 0 }
+  if ($null -eq $session) { return '{}' }
   $props = Await ($session.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])
   $timeline = $session.GetTimelineProperties()
   $playback = $session.GetPlaybackInfo()
@@ -42,15 +46,24 @@ try {
     $age = ((Get-Date) - $timeline.LastUpdatedTime.LocalDateTime).TotalMilliseconds
     if ($age -gt 0 -and $age -lt 3600000) { $position += $age }
   }
-  [pscustomobject]@{
+  return ([pscustomobject]@{
     title = [string]$props.Title
     artist = [string]$props.Artist
     status = $status
     position_ms = [int]$position
     end_ms = [int]$timeline.EndTime.TotalMilliseconds
-  } | ConvertTo-Json -Compress
+  } | ConvertTo-Json -Compress)
 } catch {
-  '{}'
+  return '{}'
+}
+}
+"""
+_PS_SCRIPT = _PS_FUNCTION + "\nGet-SessionJson\n"
+# 상주 모드: stdin 한 줄마다 JSON 한 줄 응답
+_PS_LOOP_SCRIPT = _PS_FUNCTION + r"""
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+  [Console]::Out.WriteLine((Get-SessionJson))
+  [Console]::Out.Flush()
 }
 """
 
@@ -105,3 +118,59 @@ def read_media_session(timeout_sec: float = 8.0) -> MediaSession | None:
     if proc.returncode != 0:
         return None
     return parse_session_json(proc.stdout)
+
+
+class MediaSessionReader:
+    """PowerShell 프로세스 1개를 상주시켜 GSMTC를 반복 조회한다.
+
+    폴링마다 프로세스를 새로 띄우는 비용(.NET/WinRT 로드)을 없앤다.
+    프로세스가 죽으면 다음 read()에서 한 번 다시 띄우고, 그래도 실패하면
+    None을 돌려줘 창 제목 감지로 폴백한다. 스레드 1개에서만 쓰는 것을 전제로
+    하되, 락으로 동시 호출도 막는다.
+    """
+
+    def __init__(self) -> None:
+        self._proc: subprocess.Popen | None = None
+        self._lock = threading.Lock()
+
+    def _ensure_proc(self) -> subprocess.Popen | None:
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+        self._proc = None
+        if sys.platform != "win32":
+            return None
+        try:
+            self._proc = subprocess.Popen(
+                ["powershell", "-NoProfile", "-NonInteractive",
+                 "-ExecutionPolicy", "Bypass", "-Command", _PS_LOOP_SCRIPT],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, text=True, bufsize=1,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except OSError:
+            self._proc = None
+        return self._proc
+
+    def read(self) -> MediaSession | None:
+        with self._lock:
+            proc = self._ensure_proc()
+            if proc is None or proc.stdin is None or proc.stdout is None:
+                return None
+            try:
+                proc.stdin.write("\n")
+                proc.stdin.flush()
+                line = proc.stdout.readline()
+            except (OSError, ValueError):
+                line = ""
+            if not line:
+                self.close()
+                return None
+            return parse_session_json(line)
+
+    def close(self) -> None:
+        proc, self._proc = self._proc, None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
