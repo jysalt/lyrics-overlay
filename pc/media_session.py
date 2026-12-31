@@ -40,6 +40,11 @@ try {
 } catch {}
 $script:AsTaskGeneric = $null
 $script:SessionManager = $null
+$script:LastGsmtcError = ''
+function Write-GsmtcError($message) {
+  # 실패 사유를 stderr로 남긴다. stdout은 JSON 한 줄 전용이라 섞으면 안 된다.
+  try { [Console]::Error.WriteLine($message) } catch {}
+}
 function Await-Task($task, $type, $timeoutMs) {
   $m = $script:AsTaskGeneric.MakeGenericMethod($type)
   $net = $m.Invoke($null, @($task))
@@ -58,6 +63,7 @@ function Initialize-Gsmtc {
     $script:SessionManager = Await-Task ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]) 5000
     return ($null -ne $script:SessionManager)
   } catch {
+    $script:LastGsmtcError = $_.Exception.Message
     $script:AsTaskGeneric = $null
     $script:SessionManager = $null
     return $false
@@ -65,7 +71,10 @@ function Initialize-Gsmtc {
 }
 function Get-SessionsJson {
 try {
-  if (-not (Initialize-Gsmtc)) { return '' }
+  if (-not (Initialize-Gsmtc)) {
+    Write-GsmtcError ("gsmtc_init_failed: " + $script:LastGsmtcError)
+    return ''
+  }
   $items = @()
   # 현재 세션 하나가 아니라 전체 세션을 읽는다. 배경 탭/창에서 재생 중인
   # 세션도 여기에 포함되므로 포커스 없이 감지할 수 있다.
@@ -99,6 +108,11 @@ try {
   if ($items.Count -eq 0) { return '[]' }
   return (ConvertTo-Json -InputObject @($items) -Compress)
 } catch {
+  # 세션 매니저가 죽은 상태면 계속 재사용하지 말고 버린다.
+  # 다음 조회에서 Initialize-Gsmtc가 새로 만든다.
+  Write-GsmtcError ("gsmtc_query_failed: " + $_.Exception.Message)
+  $script:AsTaskGeneric = $null
+  $script:SessionManager = $null
   return ''  # 조회 실패는 빈 목록(재생 없음)과 구분한다
 }
 }
@@ -171,6 +185,9 @@ def parse_sessions_json(text: str) -> list[MediaSession] | None:
     - 옛 단일 객체 형식도 받아준다.
     """
     raw = (text or "").strip()
+    # PowerShell/콘솔 인코딩에 따라 첫 출력 앞에 BOM이 붙을 수 있다.
+    while raw.startswith("\ufeff"):
+        raw = raw[1:].lstrip()
     if not raw:
         return None
     try:
@@ -212,6 +229,9 @@ DEFAULT_READ_TIMEOUT_SEC = 5.0
 # 남으므로 상한을 짧게 둔다.
 BACKOFF_BASE_SEC = 1.0
 BACKOFF_MAX_SEC = 10.0
+# 빈 줄(조회 실패) 응답이 연속되면 상주 프로세스가 wedged 상태일 수 있어
+# 버리고 다음 조회에서 새로 띄운다.
+EMPTY_LINE_RESTART_THRESHOLD = 2
 
 
 def backoff_delay_sec(consecutive_failures: int) -> float:
@@ -227,9 +247,10 @@ def read_media_session(timeout_sec: float = 8.0) -> MediaSession | None:
     if sys.platform != "win32":
         return None
     try:
+        # 인라인 -Command라 실행 정책 우회는 필요 없다.
         proc = subprocess.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive",
-             "-ExecutionPolicy", "Bypass", "-Command", _PS_SCRIPT],
+             "-Command", _PS_SCRIPT],
             capture_output=True, text=True, encoding="utf-8",
             errors="replace", timeout=timeout_sec,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -256,6 +277,29 @@ class MediaSessionReader:
         self._proc_fresh = False  # 새로 띄운 프로세스의 첫 조회인지
         self._consecutive_failures = 0
         self._next_attempt_at = 0.0  # monotonic 기준, 백오프 종료 시각
+        # 진단 표시용 마지막 실패 사유 (exit_code/timeout/empty_line/stderr 등).
+        # 성공하면 비운다. 백오프 중에는 직전 사유를 유지한다.
+        self.last_error = ""
+        self._empty_line_failures = 0
+        self._stderr_tail = ""
+
+    def _set_error(self, kind: str, detail: str = "") -> None:
+        text = kind if not detail else f"{kind}: {detail}"
+        tail = " ".join((self._stderr_tail or "").split())[:200]
+        if tail and tail not in text:
+            text = f"{text} (stderr: {tail})"
+        self.last_error = text[:300]
+
+    def _collect_stderr(self, stream) -> None:
+        """stderr 파이프가 차서 PowerShell이 막히지 않게 계속 비운다."""
+        try:
+            for line in stream:
+                cleaned = " ".join(
+                    str(line).lstrip("\ufeff").split())[:300]
+                if cleaned:
+                    self._stderr_tail = cleaned
+        except (OSError, ValueError):
+            pass
 
     def _register_failure(self) -> None:
         self._consecutive_failures += 1
@@ -265,26 +309,39 @@ class MediaSessionReader:
     def _register_success(self) -> None:
         self._consecutive_failures = 0
         self._next_attempt_at = 0.0
+        self._empty_line_failures = 0
+        self._stderr_tail = ""
+        self.last_error = ""
 
     def _ensure_proc(self) -> subprocess.Popen | None:
         if self._proc is not None and self._proc.poll() is None:
             return self._proc
-        self._proc = None
-        self._proc_fresh = False
+        if self._proc is not None:
+            self.close()  # 죽은 프로세스의 파이프까지 정리
         if sys.platform != "win32":
+            self.last_error = "unsupported_platform"
             return None
         try:
+            # 인라인 -Command라 실행 정책 우회는 필요 없다.
+            # stderr는 버리지 않고 모아 진단에 쓴다 (_collect_stderr).
             self._proc = subprocess.Popen(
                 ["powershell.exe", "-NoProfile", "-NonInteractive",
-                 "-ExecutionPolicy", "Bypass", "-Command", _PS_LOOP_SCRIPT],
+                 "-Command", _PS_LOOP_SCRIPT],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+                stderr=subprocess.PIPE, text=True, encoding="utf-8",
                 errors="replace", bufsize=1,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             self._proc_fresh = True
-        except OSError:
+            self._empty_line_failures = 0
+            self._stderr_tail = ""
+            stderr = getattr(self._proc, "stderr", None)
+            if stderr is not None:
+                threading.Thread(target=self._collect_stderr,
+                                 args=(stderr,), daemon=True).start()
+        except OSError as exc:
             self._proc = None
+            self._set_error("spawn_error", str(exc))
         return self._proc
 
     def read_all(self, timeout_sec: float = DEFAULT_READ_TIMEOUT_SEC
@@ -297,6 +354,9 @@ class MediaSessionReader:
                 return None
             proc = self._ensure_proc()
             if proc is None or proc.stdin is None or proc.stdout is None:
+                if proc is not None:
+                    self._set_error("pipe_closed")
+                    self.close()
                 if sys.platform == "win32":
                     self._register_failure()
                 return None
@@ -306,7 +366,11 @@ class MediaSessionReader:
             try:
                 proc.stdin.write("\n")
                 proc.stdin.flush()
-            except (OSError, ValueError):
+            except (OSError, ValueError) as exc:
+                code = proc.poll()
+                detail = (f"exit_code={code}" if code is not None
+                          else str(exc))
+                self._set_error("stdin_write_failed", detail)
                 self.close()
                 self._register_failure()
                 return None
@@ -326,19 +390,41 @@ class MediaSessionReader:
             reader.start()
             reader.join(timeout_sec)
             if reader.is_alive():
+                self._set_error("timeout", f"{timeout_sec:.1f}s")
                 self.close()  # 죽이면 막힌 readline도 풀린다
                 self._register_failure()
                 return None
             self._proc_fresh = False
             line = result[0] if result else ""
             if not line:
+                # EOF: 프로세스가 죽었으면 종료 코드를 진단에 남긴다.
+                code = proc.poll()
+                if code is None:
+                    self._set_error("eof", "stdout closed")
+                else:
+                    self._set_error("exit_code", str(code))
                 self.close()
                 self._register_failure()
                 return None
             sessions = parse_sessions_json(line)
             if sessions is None:
-                # 빈 응답('' 한 줄) = PowerShell 쪽 조회 실패. 프로세스는
-                # 살아 있을 수 있지만, 계속 실패하면 백오프로 쉰다.
+                if not line.strip().lstrip("\ufeff").strip():
+                    # 빈 줄 = PowerShell 쪽 조회 실패 (사유는 stderr).
+                    # stderr 수집 스레드가 아직 못 읽었을 수 있어 잠깐 기다린다.
+                    self._empty_line_failures += 1
+                    if not self._stderr_tail:
+                        time.sleep(0.05)
+                    self._set_error(
+                        "empty_line",
+                        f"연속 {self._empty_line_failures}회")
+                    if (self._empty_line_failures
+                            >= EMPTY_LINE_RESTART_THRESHOLD):
+                        # wedged 상태로 보고 버린다. 다음 조회에서 새로 띄운다.
+                        self.close()
+                else:
+                    self._empty_line_failures = 0
+                    self._set_error("invalid_json",
+                                    " ".join(line.split())[:120])
                 self._register_failure()
             else:
                 self._register_success()
@@ -356,10 +442,46 @@ class MediaSessionReader:
         return sessions[0]
 
     def close(self) -> None:
+        """프로세스를 끝내고 파이프까지 정리한다. 여러 번 불러도 안전하다.
+
+        terminate만 하고 wait하지 않으면 좀비/핸들이 남고, 파이프를
+        닫지 않으면 파일 디스크립터가 샌다. last_error는 진단 표시용이라
+        여기서 지우지 않는다.
+        """
         proc, self._proc = self._proc, None
         self._proc_fresh = False
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                wait = getattr(proc, "wait", None)
+                if callable(wait):
+                    try:
+                        wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        kill = getattr(proc, "kill", None)
+                        if callable(kill):
+                            try:
+                                kill()
+                            except OSError:
+                                pass
+                        try:
+                            wait(timeout=2.0)
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
+                    except OSError:
+                        pass
+        finally:
+            for stream in (getattr(proc, "stdin", None),
+                           getattr(proc, "stdout", None),
+                           getattr(proc, "stderr", None)):
+                close_stream = getattr(stream, "close", None)
+                if callable(close_stream):
+                    try:
+                        close_stream()
+                    except (OSError, ValueError):
+                        pass

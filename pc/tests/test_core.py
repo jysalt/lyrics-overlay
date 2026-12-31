@@ -314,6 +314,60 @@ class LrclibTest(unittest.TestCase):
         with mock.patch.object(core.urllib.request, "urlopen", fake):
             self.assertIsNone(core.fetch_synced_lrc("YELLOW GHOST", "", 0))
 
+    def test_title_only_same_name_songs_pick_duplicated_artist(self):
+        # 실제 사례: 아티스트 없이 'Lemon'만 감지되면 검색 첫 결과인
+        # 'LemON - Scarlett'(폴란드어)가 요네즈 켄시 곡처럼 표시됐다.
+        # 제목 전체가 정확히 같은 후보를 우선하고, 동명 곡이 여럿이면
+        # 같은 아티스트로 중복 등록된 쪽을 고른다.
+        fake = fake_urlopen_factory([
+            ("/api/search", [
+                {"trackName": "LemON - Scarlett", "artistName": "LemON",
+                 "syncedLyrics": "[00:01]polish", "duration": 275},
+                {"trackName": "Lemon", "artistName": "Sati Akura",
+                 "syncedLyrics": "[00:01]russian", "duration": 260},
+                {"trackName": "Lemon",
+                 "artistName": "米津玄師 (よねづ けんし)",
+                 "syncedLyrics": "[00:01]japanese", "duration": 274},
+                {"trackName": "Lemon", "artistName": "U2",
+                 "syncedLyrics": "[00:01]english", "duration": 417},
+                {"trackName": "Lemon", "artistName": "米津玄師",
+                 "syncedLyrics": "[00:01]japanese2", "duration": 256},
+            ]),
+        ])
+        with mock.patch.object(core.urllib.request, "urlopen", fake):
+            self.assertEqual(core.fetch_synced_lrc("Lemon", "", 0),
+                             "[00:01]japanese")
+
+    def test_title_only_ambiguous_same_name_returns_none(self):
+        # 동명 곡이 여럿인데 어느 쪽인지 갈리지 않으면, 다른 곡 가사를
+        # 보여주느니 찾지 못한 것으로 둔다.
+        fake = fake_urlopen_factory([
+            ("/api/search", [
+                {"trackName": "Lemon", "artistName": "Sati Akura",
+                 "syncedLyrics": "[00:01]russian", "duration": 260},
+                {"trackName": "Lemon", "artistName": "U2",
+                 "syncedLyrics": "[00:01]english", "duration": 417},
+            ]),
+        ])
+        with mock.patch.object(core.urllib.request, "urlopen", fake):
+            self.assertIsNone(core.fetch_synced_lrc("Lemon", "", 0))
+
+    def test_title_only_same_lyrics_artist_spellings(self):
+        # 아티스트 표기만 다르고 가사가 같으면 같은 곡으로 본다.
+        fake = fake_urlopen_factory([
+            ("/api/search", [
+                {"trackName": "YELLOW GHOST", "artistName": "米津玄師",
+                 "syncedLyrics": "[00:01]right", "duration": 173},
+                {"trackName": "YELLOW GHOST", "artistName": "Yonezu, Kenshi",
+                 "syncedLyrics": "[00:02]right", "duration": 173},
+                {"trackName": "Yellow Ghost", "artistName": "Kenshi Yonezu",
+                 "syncedLyrics": "[00:03]right", "duration": 173},
+            ]),
+        ])
+        with mock.patch.object(core.urllib.request, "urlopen", fake):
+            self.assertEqual(core.fetch_synced_lrc("YELLOW GHOST", "", 0),
+                             "[00:01]right")
+
     def test_flipped_artist_title_still_matches(self):
         # 'ピースサイン - Peace Sign' 제목이 아티스트/곡으로 뒤집혀 파싱된 경우
         fake = fake_urlopen_factory([
@@ -734,6 +788,104 @@ class MediaSessionHardeningTest(unittest.TestCase):
         reader._proc_fresh = True
         self.assertEqual(reader.read_all(timeout_sec=0.05), [])
         self.assertFalse(reader._proc.terminated)
+        self.assertEqual(reader.last_error, "")
+
+    def test_script_resets_manager_and_reports_stderr(self):
+        import media_session
+        script = media_session._PS_LOOP_SCRIPT
+        # 초기화 실패와 조회 예외 모두 사유를 stderr로 남기고,
+        # 조회 예외에서는 세션 매니저를 버려 다음 조회에서 새로 만든다.
+        self.assertIn("[Console]::Error.WriteLine", script)
+        self.assertIn("gsmtc_init_failed", script)
+        self.assertIn("gsmtc_query_failed", script)
+        self.assertGreaterEqual(script.count("$script:SessionManager = $null"), 2)
+        # 인라인 -Command에는 실행 정책 우회가 필요 없다.
+        source = Path(media_session.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("ExecutionPolicy", source)
+        self.assertNotIn("stderr=subprocess.DEVNULL", source)
+
+    def test_parse_sessions_json_strips_bom(self):
+        from media_session import parse_sessions_json
+        self.assertEqual(parse_sessions_json("\ufeff[]"), [])
+        sessions = parse_sessions_json(
+            '\ufeff[{"title": "Lemon", "artist": "Kenshi Yonezu", '
+            '"status": "Playing", "position_ms": 1000}]')
+        self.assertEqual([s.title for s in sessions], ["Lemon"])
+
+    def test_empty_line_consecutive_restarts_process(self):
+        from media_session import MediaSessionReader
+        reader = MediaSessionReader()
+        fake = self._fake_proc("\n")  # 빈 줄 = 조회 실패
+        reader._proc = fake
+        reader._stderr_tail = "gsmtc_query_failed: boom"
+        self.assertIsNone(reader.read_all(timeout_sec=1.0))
+        self.assertIn("empty_line", reader.last_error)
+        self.assertIn("boom", reader.last_error)
+        self.assertFalse(fake.terminated)  # 1회는 프로세스 유지
+        reader._next_attempt_at = 0.0  # 백오프 건너뜀
+        self.assertIsNone(reader.read_all(timeout_sec=1.0))
+        # 연속 빈 줄이면 wedged로 보고 버린다 (다음 조회에서 새로 띄움)
+        self.assertTrue(fake.terminated)
+        self.assertIsNone(reader._proc)
+
+    def test_timeout_and_exit_code_in_last_error(self):
+        from media_session import MediaSessionReader
+        reader = MediaSessionReader()
+        reader._proc = self._fake_proc("[]\n", delay=0.5)
+        self.assertIsNone(reader.read_all(timeout_sec=0.05))
+        self.assertIn("timeout", reader.last_error)
+
+        class DeadProc:
+            def __init__(self):
+                self.stdin = io.StringIO()
+                self.stdout = io.StringIO("")  # EOF
+                self.stderr = io.StringIO()
+                self._polls = 0
+
+            def poll(self):
+                self._polls += 1
+                return None if self._polls == 1 else 3
+
+            def terminate(self):
+                pass
+
+        reader = MediaSessionReader()
+        reader._proc = DeadProc()
+        self.assertIsNone(reader.read_all(timeout_sec=1.0))
+        self.assertIn("exit_code", reader.last_error)
+        self.assertIn("3", reader.last_error)
+
+    def test_close_waits_and_closes_pipes(self):
+        from media_session import MediaSessionReader
+
+        class FakeProc:
+            def __init__(self):
+                self.stdin = io.StringIO()
+                self.stdout = io.StringIO()
+                self.stderr = io.StringIO()
+                self.terminated = False
+                self.waited = False
+
+            def poll(self):
+                return 0 if self.terminated else None
+
+            def terminate(self):
+                self.terminated = True
+
+            def wait(self, timeout=None):
+                self.waited = True
+                return 0
+
+        reader = MediaSessionReader()
+        fake = FakeProc()
+        reader._proc = fake
+        reader.close()
+        reader.close()  # 두 번 닫아도 오류 없음
+        self.assertTrue(fake.terminated)
+        self.assertTrue(fake.waited)
+        self.assertTrue(fake.stdin.closed)
+        self.assertTrue(fake.stdout.closed)
+        self.assertTrue(fake.stderr.closed)
 
 
 class AutoDetectRegressionTest(unittest.TestCase):
@@ -943,6 +1095,9 @@ class AllSessionsTest(unittest.TestCase):
         import bandi_pc
         # 조회 실패(None)와 재생 없음([])을 구분해서 보여준다.
         self.assertIn("조회 실패", bandi_pc.media_diagnosis(None))
+        # 실패 사유가 있으면 진단에 함께 드러난다.
+        self.assertIn("timeout", bandi_pc.media_diagnosis(None, "timeout: 5.0s"))
+        self.assertIn("exit_code", bandi_pc.media_diagnosis(None, "exit_code: 3"))
         self.assertIn("세션 없음", bandi_pc.media_diagnosis([]))
         paused = self._sessions([
             {"title": "Mine", "artist": "Me", "status": "Paused",

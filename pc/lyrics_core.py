@@ -387,27 +387,94 @@ def fetch_synced_lrc(title: str, artist: str, duration_sec: int = 0) -> str | No
     results = _http_get_json(search_url)
     if not isinstance(results, list):
         return None
-    best_lrc: str | None = None
-    best_score: float | None = None
+    # 게이트(lrclib_match_score)를 통과한 후보들의 순위 점수.
+    # 제목 전체가 정확히 같은 후보를, 병기/구분자 부분만 같은 후보보다
+    # 앞에 둔다. 예: 'Lemon' 검색 첫 결과 'LemON - Scarlett'는 아티스트
+    # 이름 LemON이 곡명과 같아 부분 일치로 만점을 받았고, 그 폴란드어
+    # 가사가 요네즈 켄시의 Lemon인 것처럼 표시됐다.
+    candidates: list[tuple[float, str, str]] = []  # (순위, 아티스트, 가사)
     for item in results:
         synced = _synced_lyrics_of(item)
         if not synced:
             continue
-        score = lrclib_match_score(title, artist,
-                                   str(item.get("trackName") or ""),
-                                   str(item.get("artistName") or ""))
+        cand_title = str(item.get("trackName") or "")
+        cand_artist = str(item.get("artistName") or "")
+        score = lrclib_match_score(title, artist, cand_title, cand_artist)
         if score is None:
             continue
+        if _normalize_name(cand_title) in (_normalize_name(title),
+                                           _normalize_name(artist)):
+            score += 0.1
+        if artist:
+            # 제목만 정확하고 아티스트가 전혀 다른 후보(동명 다른 곡)가
+            # 제목+아티스트 모두 맞는 후보와 동점이 되지 않게 한다.
+            score += 0.1 * _name_similarity(artist, cand_artist)
         item_duration = item.get("duration") or 0
         if duration_sec > 0 and isinstance(item_duration, (int, float)) \
                 and item_duration > 0:
             # 같은 곡의 버전이 여럿이면 길이가 가까운 쪽을 고르되,
             # 길이 차이가 제목/아티스트 일치를 뒤집지는 않게 한다.
             score -= min(abs(float(item_duration) - duration_sec) / 300.0, 0.2)
-        if best_score is None or score > best_score:
-            best_score = score
-            best_lrc = synced
-    return best_lrc
+        candidates.append((score, cand_artist, synced))
+    if not candidates:
+        return None
+    best_score = max(score for score, _, _ in candidates)
+    top = [c for c in candidates if c[0] >= best_score - 0.02]
+    if artist or len(top) == 1:
+        return max(candidates, key=lambda c: c[0])[2]
+    # 아티스트를 모르는 상태(창 제목만 감지)에서 동명 곡이 여럿 동점이면
+    # 순서만으로 고르면 다른 곡 가사가 나온다 ('Lemon' 동명 곡 다수).
+    def lyric_text(synced: str) -> str:
+        return "\n".join(
+            text for line in synced.splitlines()
+            if (text := _TIMESTAMP_RE.sub("", line).strip()))
+
+    if len({lyric_text(synced) for _, _, synced in top}) == 1:
+        # 아티스트 표기만 다르고 가사가 같으면 같은 곡이다
+        # ('YELLOW GHOST': 米津玄師 / Yonezu, Kenshi / Kenshi Yonezu).
+        return max(top, key=lambda c: c[0])[2]
+    # 표기 변형 아티스트('米津玄師 (よねづ けんし)'와 '米津玄師',
+    # 'Kenshi Yonezu'와 'Yonezu Kenshi')를 단어 겹침으로 묶는다.
+    # 같은 아티스트 후보가 여럿인 그룹만 남기고, 검색 순위가 앞설수록
+    # 가중치를 크게 줘서 고른다. 중복 등록이 없는 동명 곡들만 있으면
+    # 어느 곡인지 알 수 없으므로 표시하지 않는다.
+    stop = {"feat", "ft", "the", "and"}
+    token_sets = [
+        {t for t in _normalize_name(cand_artist).split()
+         if len(t) >= 2 and t not in stop}
+        for _, cand_artist, _ in top
+    ]
+    parent = list(range(len(top)))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i in range(len(top)):
+        for j in range(i + 1, len(top)):
+            if token_sets[i] & token_sets[j]:
+                parent[find(i)] = find(j)
+    groups: dict[int, list[int]] = {}
+    for i in range(len(top)):
+        groups.setdefault(find(i), []).append(i)
+    if len(groups) == 1:
+        return max(top, key=lambda c: c[0])[2]
+    multi = {root: idxs for root, idxs in groups.items() if len(idxs) >= 2}
+    if not multi:
+        return None
+
+    def weight(idxs: list[int]) -> float:
+        return sum(1.0 / (i + 1) for i in idxs)
+
+    ranked = sorted(multi, key=lambda root: weight(multi[root]),
+                    reverse=True)
+    if len(ranked) == 1 or weight(multi[ranked[0]]) > \
+            weight(multi[ranked[1]]) * 1.2:
+        return max((top[i] for i in multi[ranked[0]]),
+                   key=lambda c: c[0])[2]
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -583,16 +650,17 @@ class LyricsCache:
 
     def _key(self, title, artist, duration_sec, has_key, model,
              need_pron: bool = True) -> str:
-        # v2: LRCLIB 후보 검증 전에 잘못 매칭돼 저장된 캐시를 무효화한다.
+        # v3: 아티스트를 모를 때 동명 곡을 잘못 골라 저장된 캐시(예:
+        # 'Lemon'에 폴란드어 가사)를 무효화한다.
         # 발음 없이 번역한 캐시를 발음 표시 설정에서 재사용하면 발음이
         # 비어 보이므로, 발음 포함 여부를 키에 넣는다.
         pron_part = "pron" if need_pron else "nopron"
-        raw = f"v2|{title}|{artist}|{duration_sec}|auto|{has_key}|{model}|{pron_part}"
+        raw = f"v3|{title}|{artist}|{duration_sec}|auto|{has_key}|{model}|{pron_part}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
     def _legacy_key(self, title, artist, duration_sec, has_key, model) -> str:
         # 발음 구분이 없던 시절의 캐시 (항상 발음 포함이라 그대로 쓸 수 있다).
-        raw = f"v2|{title}|{artist}|{duration_sec}|auto|{has_key}|{model}"
+        raw = f"v3|{title}|{artist}|{duration_sec}|auto|{has_key}|{model}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
     def read(self, title, artist, duration_sec, has_key, model,

@@ -328,15 +328,20 @@ def gsmtc_absent_action(seen_for_track: bool, absent_sec: float | None,
     return "freeze"
 
 
-def media_diagnosis(sessions) -> str:
+def media_diagnosis(sessions, error: str = "") -> str:
     """GSMTC 조회 결과 진단 한 줄. (순수 함수)
 
     sessions가 None이면 조회 자체가 실패한 것이라, 창 제목 감지로만
     동작 중이라는 뜻이다. 이 경우 일반 YouTube처럼 창 제목 규칙에서
     제외된 소스는 재생 중이어도 감지가 안 되므로, 그 사실을 드러낸다.
+    error(exit_code/timeout/empty_line/stderr 등)가 있으면 함께 보여줘
+    왜 실패했는지 바로 알 수 있게 한다.
     """
     if sessions is None:
-        return ("미디어 세션(GSMTC) 조회 실패 — 창 제목 감지로만 동작 중이에요. "
+        reason = " ".join(str(error or "").split())[:200]
+        detail = f" ({reason})" if reason else ""
+        return (f"미디어 세션(GSMTC) 조회 실패{detail} — "
+                "창 제목 감지로만 동작 중이에요. "
                 "이 상태에서는 일반 YouTube 영상이 감지되지 않아요")
     if not sessions:
         return "미디어 세션 없음 — 재생 중인 앱이 세션을 등록하지 않았어요"
@@ -1141,8 +1146,9 @@ class BandiPC:
                 # 현재 세션 하나가 아니라 전체 세션을 읽는다. 배경 탭/창에서
                 # 재생 중인 세션도 포함돼 포커스 없이 감지할 수 있다.
                 sessions = self.media_reader.read_all()
-            except Exception:
+            except Exception as exc:
                 sessions = None  # 조회 오류로 폴링 스레드가 죽으면 안 된다
+                self.media_reader.last_error = f"poll_error: {exc}"[:300]
             self.media_queue.put(sessions)
             # 조회에 걸린 시간만큼 빼고 기다려 실제 간격을 MEDIA_POLL_SEC로
             # 유지한다 (안 그러면 조회 시간 + 대기 시간이 돼 seek 반영이 늦다).
@@ -1164,7 +1170,9 @@ class BandiPC:
         except queue.Empty:
             pass
         if last_item is not ...:
-            self._media_diagnosis = media_diagnosis(last_item)
+            error = (getattr(self.media_reader, "last_error", "")
+                     if last_item is None else "")
+            self._media_diagnosis = media_diagnosis(last_item, error)
             self._refresh_diagnosis()
         if sessions is None or self.manual_override or not self.auto_detect_var.get():
             return
