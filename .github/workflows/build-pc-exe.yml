@@ -25,6 +25,7 @@ jobs:
         run: >
           python -m pip install --upgrade pip
           "pyinstaller>=6,<7"
+          "Pillow>=10,<12"
           "winrt-Windows.Media.Control>=3.2,<4"
           "winrt-Windows.Foundation>=3.2,<4"
           "winrt-Windows.Foundation.Collections>=3.2,<4"
@@ -41,6 +42,9 @@ jobs:
           GlobalSystemMediaTransportControlsSessionManager;
           print(GlobalSystemMediaTransportControlsSessionManager)"
 
+      - name: Generate icon from Android launcher PNG
+        run: python pc/make_icon.py
+
       - name: Run unit tests
         working-directory: pc
         run: python -m unittest discover -s tests -v
@@ -54,6 +58,8 @@ jobs:
           --noconfirm
           --name bandi-gasa-pc
           --paths pc
+          --icon pc/bandi.ico
+          --add-data "pc/bandi.ico;."
           --collect-all winrt
           pc/bandi_pc.py
 
