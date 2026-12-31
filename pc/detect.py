@@ -7,7 +7,7 @@ Windows Media Session(WinRT) API는 winsdk 등 외부 패키지가 필요하므�
 
 감지 대상 창 제목 규칙:
 - Spotify 데스크톱 앱: 재생 중 "아티스트 - 곡", 일시정지 시 "Spotify"(등)
-- 브라우저 YouTube: "제목 - YouTube", YouTube Music: "제목 - YouTube Music"
+- 브라우저 YouTube Music: "제목 - YouTube Music" (일반 YouTube 영상은 감지하지 않음)
 - VLC: "파일명/제목 - VLC media player"
 - foobar2000 / MusicBee / AIMP: "아티스트 - 곡" 형태
 """
@@ -34,7 +34,6 @@ class Detection:
 _PRIORITY = {
     "spotify": 0,
     "youtube_music": 1,
-    "youtube": 2,
     "vlc": 3,
     "foobar2000": 3,
     "musicbee": 3,
@@ -92,20 +91,20 @@ def parse_window_title(title: str, process_name: str = "") -> Detection | None:
                 )
         return None
 
-    # --- YouTube Music / YouTube (브라우저 탭 제목) ---
-    for suffix, source in ((" - YouTube Music", "youtube_music"),
-                           (" - YouTube", "youtube")):
-        if text.endswith(suffix):
-            inner = text[: -len(suffix)].strip()
-            if not inner or inner.lower() in {"youtube", "youtube music"}:
-                return Detection(track=None, source=source, playing=False, raw_title=raw)
-            artist, song = _parse_youtube_title(inner)
-            if not song:
-                return None
-            return Detection(
-                track=Track(title=song, artist=artist, source=source),
-                source=source, playing=True, raw_title=raw,
-            )
+    # --- YouTube Music (브라우저 탭 제목) ---
+    # 일반 YouTube 영상("... - YouTube")은 노래 감상용이 아니므로 무시한다.
+    suffix, source = " - YouTube Music", "youtube_music"
+    if text.endswith(suffix):
+        inner = text[: -len(suffix)].strip()
+        if not inner or inner.lower() == "youtube music":
+            return Detection(track=None, source=source, playing=False, raw_title=raw)
+        artist, song = _parse_youtube_title(inner)
+        if not song:
+            return None
+        return Detection(
+            track=Track(title=song, artist=artist, source=source),
+            source=source, playing=True, raw_title=raw,
+        )
 
     # --- VLC ---
     if text.endswith(" - VLC media player"):
@@ -146,7 +145,7 @@ def choose_detection(detections: list[Detection]) -> Detection | None:
     """여러 창 중 하나 선택: 재생 중 > 일시정지 신호, 포그라운드, 소스 우선순위.
 
     포그라운드(지금 보고 있는 창)를 소스 우선순위보다 앞에 둬서, Spotify가
-    백그라운드에서 재생 중이어도 앞에 띄운 YouTube 영상의 가사가 나오게 한다.
+    백그라운드에서 재생 중이어도 앞에 띄운 창의 가사가 나오게 한다.
     """
     if not detections:
         return None

@@ -92,12 +92,15 @@ class DetectParseTest(unittest.TestCase):
         self.assertIsNone(paused.track)
 
     def test_youtube_variants(self):
-        d = detect_mod.parse_window_title("(3) IU - 밤편지 (Official MV) - YouTube", "chrome.exe")
-        self.assertEqual(d.source, "youtube")
-        self.assertEqual((d.track.artist, d.track.title), ("IU", "밤편지"))
+        # 일반 YouTube 영상은 감지하지 않는다
+        self.assertIsNone(detect_mod.parse_window_title(
+            "(3) IU - 밤편지 (Official MV) - YouTube", "chrome.exe"))
+        self.assertIsNone(detect_mod.parse_window_title(
+            "아이유 '밤편지' MV - YouTube", "chrome.exe"))
 
-        d = detect_mod.parse_window_title("아이유 '밤편지' MV - YouTube", "chrome.exe")
-        self.assertEqual((d.track.artist, d.track.title), ("아이유", "밤편지"))
+        d = detect_mod.parse_window_title("(3) IU - 밤편지 - YouTube Music", "chrome.exe")
+        self.assertEqual(d.source, "youtube_music")
+        self.assertEqual((d.track.artist, d.track.title), ("IU", "밤편지"))
 
         d = detect_mod.parse_window_title("Song - Artist - YouTube Music", "msedge.exe")
         self.assertEqual(d.source, "youtube_music")
@@ -113,10 +116,10 @@ class DetectParseTest(unittest.TestCase):
 
     def test_choose_prefers_foreground_playing(self):
         spotify = detect_mod.parse_window_title("A - One", "Spotify.exe")
-        youtube = detect_mod.parse_window_title("B - Two - YouTube", "chrome.exe")
+        youtube = detect_mod.parse_window_title("B - Two - YouTube Music", "chrome.exe")
         youtube.foreground = True
         chosen = detect_mod.choose_detection([spotify, youtube])
-        self.assertEqual(chosen.source, "youtube")
+        self.assertEqual(chosen.source, "youtube_music")
 
     def test_non_windows_fallback(self):
         if sys.platform != "win32":

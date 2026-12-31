@@ -2,7 +2,7 @@
 """반디가사 PC - Windows 데스크톱 자막 오버레이.
 
 표준 라이브러리만 사용한다 (tkinter + urllib + ctypes).
-- 현재 곡 감지: Win32 창 제목 (Spotify / YouTube / YouTube Music / VLC 등)
+- 현재 곡 감지: Win32 창 제목 (Spotify / YouTube Music / VLC 등)
 - 가사: LRCLIB 싱크 가사, 번역: Gemini (키 없으면 원문만)
 - 화면 하단 항상-위 자막 띠: 원문 + 번역 (+발음), 드래그 이동, 클릭 통과
 
@@ -163,7 +163,7 @@ class BandiPC:
             return "자동 감지는 Windows에서만 동작해요. 수동 입력으로 곡을 지정하세요."
         if not self.api_key:
             return "곡을 감지하면 원문 가사를 표시해요. 번역을 원하면 Gemini API 키를 넣어주세요."
-        return "Spotify / YouTube 창 제목으로 현재 곡을 감지하는 중…"
+        return "Spotify / YouTube Music 창 제목으로 현재 곡을 감지하는 중…"
 
     # ------------------------------------------------------------- 제어 창
     def _build_control_window(self) -> None:
@@ -592,7 +592,7 @@ class BandiPC:
                 self._refresh_overlay_visibility()
             return
 
-        # 아무 창도 감지되지 않음: YouTube 탭을 닫은 경우 등으로 보고
+        # 아무 창도 감지되지 않음: 음악 창을 닫은 경우 등으로 보고
         # 일정 시간 뒤 시계를 멈춘다 (다시 나타나면 재개).
         if (self.track is not None and self.clock.playing
                 and now - self.last_seen_at > ABSENCE_PAUSE_SEC):
