@@ -219,7 +219,9 @@ def list_window_titles() -> list[tuple[str, str, bool]]:
         def callback(hwnd, _lparam):
             # 창 하나에서 오류가 나도 열거 전체가 중단되면 안 된다.
             try:
-                if not user32.IsWindowVisible(hwnd):
+                # 최소화된 창도 포함한다. 음악 창을 최소화해 두면
+                # 포커스해야만 감지되는 것처럼 보일 수 있다.
+                if not user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd):
                     return True
                 length = user32.GetWindowTextLengthW(hwnd)
                 if length <= 0:

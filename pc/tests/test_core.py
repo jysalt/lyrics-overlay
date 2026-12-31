@@ -477,3 +477,80 @@ class AutoDetectRegressionTest(unittest.TestCase):
         self.assertIsNone(reader.read(timeout_sec=0.2))
         self.assertLess(time_mod.monotonic() - started, 1.5)
         self.assertTrue(fake.terminated)  # 멈춘 프로세스는 버리고 다음에 새로 띄운다
+
+
+class AllSessionsTest(unittest.TestCase):
+    """포커스 없이 감지 + 정지 시 숨김 관련 회귀 테스트."""
+
+    def _sessions(self, payload):
+        from media_session import parse_sessions_json
+        return parse_sessions_json(json.dumps(payload))
+
+    def test_parse_sessions_array_and_empty_and_failure(self):
+        from media_session import parse_sessions_json
+        sessions = self._sessions([
+            {"title": "Paused Song", "artist": "A", "status": "Paused",
+             "position_ms": 1000, "app_id": "browser"},
+            {"title": "Playing Song", "artist": "B", "status": "Playing",
+             "position_ms": 2000, "app_id": "browser"},
+            {"title": "", "status": "Playing"},
+        ])
+        self.assertEqual([s.title for s in sessions],
+                         ["Paused Song", "Playing Song"])
+        self.assertEqual(sessions[1].source_app, "browser")
+        # 재생 없음([])과 조회 실패(None)는 구분된다
+        self.assertEqual(parse_sessions_json("[]"), [])
+        self.assertEqual(parse_sessions_json("{}"), [])
+        self.assertIsNone(parse_sessions_json(""))
+        self.assertIsNone(parse_sessions_json("not json"))
+
+    def test_background_playing_session_chosen_over_paused_current(self):
+        # 포커스된 창의 일시정지 세션이 있어도, 배경에서 재생 중인
+        # 세션을 골라야 포커스 없이 감지된다.
+        import bandi_pc
+        sessions = self._sessions([
+            {"title": "Foreground Video", "artist": "", "status": "Paused",
+             "position_ms": 0},
+            {"title": "YELLOW GHOST", "artist": "Kenshi Yonezu",
+             "status": "Playing", "position_ms": 104000},
+        ])
+        chosen = bandi_pc.choose_media_session(sessions, None)
+        self.assertEqual(chosen.title, "YELLOW GHOST")
+        self.assertTrue(chosen.playing)
+
+    def test_current_playing_kept_and_paused_same_chosen(self):
+        import bandi_pc
+        current = core.Track(title="Mine", artist="Me", source="media_session")
+        sessions = self._sessions([
+            {"title": "Other", "artist": "X", "status": "Playing",
+             "position_ms": 0},
+            {"title": "Mine", "artist": "Me", "status": "Playing",
+             "position_ms": 5000},
+        ])
+        self.assertEqual(
+            bandi_pc.choose_media_session(sessions, current).title, "Mine")
+        # 재생 중인 게 없으면 현재 곡의 일시정지 세션을 골라 정지를 반영한다
+        paused = self._sessions([
+            {"title": "Other", "artist": "X", "status": "Paused",
+             "position_ms": 0},
+            {"title": "Mine", "artist": "Me", "status": "Paused",
+             "position_ms": 5000},
+        ])
+        chosen = bandi_pc.choose_media_session(paused, current)
+        self.assertEqual(chosen.title, "Mine")
+        self.assertFalse(chosen.playing)
+        # 현재 곡 세션이 아예 없으면 None (사라짐 = 멈춤 판단 재료)
+        gone = self._sessions([
+            {"title": "Other", "artist": "X", "status": "Paused",
+             "position_ms": 0},
+        ])
+        self.assertIsNone(bandi_pc.choose_media_session(gone, current))
+        self.assertIsNone(bandi_pc.choose_media_session([], current))
+
+    def test_youtube_music_title_does_not_resume_after_stop(self):
+        # YouTube Music 제목은 멈춰도 그대로라 재개 증거가 못 된다.
+        # 이걸로 재개하면 노래를 멈춰도 가사가 계속 나온다.
+        import bandi_pc
+        self.assertFalse(bandi_pc.title_resume_allowed("youtube_music"))
+        self.assertTrue(bandi_pc.title_resume_allowed("spotify"))
+        self.assertTrue(bandi_pc.title_resume_allowed("vlc"))

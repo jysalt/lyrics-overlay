@@ -37,7 +37,6 @@ from lyrics_core import (
     format_ms,
     load_lyrics,
     migrate_model,
-    parse_time_input,
 )
 
 COLOR_PRESETS = {
@@ -75,7 +74,10 @@ MEDIA_POLL_SEC = 2.0  # GSMTC 실제 재생 위치 폴링
 # 감지 지연(최대 1.2초)으로 생긴 초기 오차를 그대로 남겨 곡 내내 틀어졌다.
 MEDIA_DRIFT_THRESHOLD_MS = 600
 TICK_INTERVAL_MS = 100  # 줄 전환 표시 지연을 줄인다 (값 바뀔 때만 갱신하므로 가볍다)
-ABSENCE_PAUSE_SEC = 15.0  # 감지 창이 사라진 지 이만큼 지나면 시계 일시정지
+ABSENCE_PAUSE_SEC = 4.0  # 감지 창이 사라진 지 이만큼 지나면 시계 정지+가사 숨김
+# GSMTC에서 현재 곡 세션이 사라진 뒤 이만큼 지나면 재생이 멈춘 것으로 본다.
+# (곡 전환 순간의 일시적인 빈 목록으로 가사가 깜빡이지 않게 하는 유예)
+GSMTC_ABSENT_GRACE_SEC = 3.0
 
 # Windows 확장 창 스타일 (자막 오버레이 전용)
 GWL_EXSTYLE = -20
@@ -216,6 +218,48 @@ def session_action(playing: bool, is_same_track: bool) -> str:
     return "start" if playing else "ignore"
 
 
+def session_track(session) -> Track:
+    """GSMTC 세션을 Track으로 변환한다."""
+    from lyrics_core import clean_artist_name, clean_track_title
+    return Track(title=clean_track_title(session.title),
+                 artist=clean_artist_name(session.artist),
+                 duration_sec=session.end_ms // 1000, source="media_session")
+
+
+def choose_media_session(sessions, current: Track | None):
+    """전체 GSMTC 세션 중 반영할 세션 1개 선택. 없으면 None.
+
+    - 재생 중인 세션이 있으면 그걸 고른다. 배경 탭/창에서 재생 중이어도
+      전체 세션 목록에는 들어 있으므로 포커스 없이 감지된다.
+    - 현재 곡이 재생 중이면 다른 재생 세션보다 현재 곡을 유지한다
+      (다른 앱이 재생을 시작했다고 가사가 갑자기 바뀌지 않게).
+    - 재생 중인 게 없으면 현재 곡의 일시정지 세션을 골라 정지를 반영한다.
+      일시정지된 다른 곡 세션은 고르지 않는다 (현재 곡 가로채기 방지).
+    """
+    if not sessions:
+        return None
+    playing = [s for s in sessions if s.playing and session_track(s).title]
+    for session in playing:
+        if same_track(current, session_track(session)):
+            return session
+    if playing:
+        return playing[0]
+    for session in sessions:
+        if not session.playing and same_track(current, session_track(session)):
+            return session
+    return None
+
+
+def title_resume_allowed(source: str) -> bool:
+    """창 제목 감지만으로 일시정지된 시계를 재개해도 되는지.
+
+    YouTube Music 탭 제목은 일시정지/정지해도 곡 제목 그대로라 재생 중이라는
+    증거가 못 된다. 이걸로 재개하면 노래를 멈춰도 가사가 계속 나온다.
+    Spotify처럼 일시정지 시 제목이 바뀌는 소스만 제목을 증거로 쓴다.
+    """
+    return source != "youtube_music"
+
+
 def same_track(a: Track | None, b: Track | None) -> bool:
     """소스가 달라도 같은 곡인지 (GSMTC vs 창 제목 감지 충돌 방지)."""
     if a is None or b is None:
@@ -249,10 +293,13 @@ class BandiPC:
         self.paused_by_absence = False
         self._manual_paused = False  # Space 수동 일시정지는 자동 재개로 풀지 않는다
         self._last_gsmtc_pause_at = 0.0  # GSMTC 일시정지 보고 시각 (monotonic)
+        # 현재 곡을 GSMTC로 본 적이 있는지. 본 적 있으면 세션이 사라지는 것을
+        # "재생 멈춤"으로 판단할 수 있고, 본 적 없으면(창 제목 폴백) 판단하지 않는다.
+        self._gsmtc_seen_for_track = False
+        self._gsmtc_absent_since: float | None = None  # 현재 곡 세션이 사라진 시각
         self.last_seen_at = 0.0
         self.last_line_index = -2  # 강제 갱신용 센티넬
         self._last_position_text = None  # UI 틱에서 값 바뀔 때만 갱신
-        self._last_pause_text = None
         self.result_queue: queue.Queue = queue.Queue()
 
         families = set(tkfont.families(root))
@@ -293,10 +340,10 @@ class BandiPC:
         if not self.config.get("auto_detect", True):
             return "자동 감지가 꺼져 있어요. '자동 감지 켜기'를 체크하세요."
         if sys.platform != "win32":
-            return "자동 감지는 Windows에서만 동작해요. 수동 입력으로 곡을 지정하세요."
+            return "자동 감지는 Windows에서만 동작해요."
         if not self.api_key:
             return "곡을 감지하면 원문 가사를 표시해요. 번역을 원하면 Gemini API 키를 넣어주세요."
-        return "Spotify / YouTube Music 창 제목으로 현재 곡을 감지하는 중…"
+        return "재생 중인 곡을 감지하는 중… (음악 창을 포커스하지 않아도 돼요)"
 
     # ------------------------------------------------------------- 제어 창
     def _apply_theme(self) -> None:
@@ -349,7 +396,7 @@ class BandiPC:
     def _build_control_window(self) -> None:
         root = self.root
         root.title("반디가사 PC")
-        root.minsize(480, 580)
+        root.minsize(480, 520)
         self._apply_theme()
 
         pad = {"padx": 2, "pady": 3}
@@ -366,66 +413,10 @@ class BandiPC:
         ttk.Label(frame, textvariable=self.position_var,
                   style="Muted.TLabel").pack(anchor="w", **pad)
 
-        # 재생 제어
-        controls = ttk.Frame(frame)
-        controls.pack(anchor="w", **pad)
-        self.pause_button = ttk.Button(controls, text="일시정지 (Space)", style="Accent.TButton",
-                                       command=self._toggle_pause)
-        self.pause_button.pack(side="left", padx=2)
-        ttk.Button(controls, text="처음부터 (R)", command=self._restart).pack(side="left", padx=2)
-        ttk.Button(controls, text="가사 다시 불러오기", command=self._reload_lyrics).pack(side="left", padx=2)
-
-        sync = ttk.Frame(frame)
-        sync.pack(anchor="w", **pad)
-        ttk.Label(sync, text="싱크 보정").pack(side="left")
-        ttk.Button(sync, text="-0.5초 [", width=9,
-                   command=lambda: self._adjust_sync(-500)).pack(side="left", padx=2)
-        ttk.Button(sync, text="+0.5초 ]", width=9,
-                   command=lambda: self._adjust_sync(500)).pack(side="left", padx=2)
+        # 재생 제어/싱크 보정/위치 이동/수동 입력 버튼은 쓰지 않아 숨겼다.
+        # 일시정지(Space)/처음부터(R)/싱크([ ])/다음 줄(N) 단축키는 그대로 동작한다.
         self.sync_var = tk.StringVar()
-        ttk.Label(sync, textvariable=self.sync_var).pack(side="left", padx=4)
-        ttk.Button(sync, text="초기화", width=7,
-                   command=lambda: self._set_sync(0)).pack(side="left")
         self._refresh_sync_label()
-        big_sync = ttk.Frame(frame)
-        big_sync.pack(anchor="w", **pad)
-        for label, delta in (("-5초", -5000), ("-1초", -1000), ("+1초", 1000), ("+5초", 5000)):
-            ttk.Button(big_sync, text=label, width=7,
-                       command=lambda d=delta: self._adjust_sync(d)).pack(side="left", padx=2)
-        ttk.Button(big_sync, text="다음 줄 시작에 맞추기 (N)",
-                   command=self._snap_to_next_line).pack(side="left", padx=6)
-
-        seek = ttk.Frame(frame)
-        seek.pack(anchor="w", **pad)
-        ttk.Label(seek, text="위치 이동 (분:초)").pack(side="left")
-        self.seek_var = tk.StringVar()
-        ttk.Entry(seek, textvariable=self.seek_var, width=9).pack(side="left", padx=4)
-        ttk.Button(seek, text="이동", command=self._seek).pack(side="left")
-
-        ttk.Separator(frame).pack(fill="x", pady=10)
-
-        # 수동 입력
-        ttk.Label(frame, text="수동 곡 입력 (자동 감지가 안 될 때)", style="Section.TLabel").pack(anchor="w", **pad)
-        manual = ttk.Frame(frame)
-        manual.pack(anchor="w", **pad)
-        ttk.Label(manual, text="아티스트").grid(row=0, column=0, sticky="e", padx=2, pady=2)
-        self.manual_artist_var = tk.StringVar()
-        ttk.Entry(manual, textvariable=self.manual_artist_var, width=34).grid(row=0, column=1, pady=2)
-        ttk.Label(manual, text="곡 제목").grid(row=1, column=0, sticky="e", padx=2, pady=2)
-        self.manual_title_var = tk.StringVar()
-        title_entry = ttk.Entry(manual, textvariable=self.manual_title_var, width=34)
-        title_entry.grid(row=1, column=1, pady=2)
-        title_entry.bind("<Return>", lambda _e: self._start_manual())
-        ttk.Label(manual, text="길이(초, 선택)").grid(row=2, column=0, sticky="e", padx=2, pady=2)
-        self.manual_duration_var = tk.StringVar()
-        ttk.Entry(manual, textvariable=self.manual_duration_var, width=10).grid(
-            row=2, column=1, sticky="w", pady=2)
-        manual_buttons = ttk.Frame(frame)
-        manual_buttons.pack(anchor="w", **pad)
-        ttk.Button(manual_buttons, text="이 곡으로 시작 (지금부터 0초)", style="Accent.TButton",
-                   command=self._start_manual).pack(side="left", padx=2)
-        ttk.Button(manual_buttons, text="자동 감지로 복귀",
-                   command=self._resume_auto).pack(side="left", padx=2)
         self.auto_detect_var = tk.BooleanVar(value=bool(self.config["auto_detect"]))
         ttk.Checkbutton(frame, text="자동 감지 켜기", variable=self.auto_detect_var,
                         command=self._on_auto_detect_toggle).pack(anchor="w", **pad)
@@ -871,9 +862,13 @@ class BandiPC:
         self.last_line_index = -2
 
     def _start_track(self, track: Track, *, manual: bool = False, position_ms: int = 0,
-                     playing: bool = True, position_known: bool = False) -> None:
+                     playing: bool = True, position_known: bool = False,
+                     from_gsmtc: bool = False) -> None:
         self.track = track
-        self.song_detected = True
+        # 자막 띠는 재생 중일 때만 보인다. 일시정지 상태로 시작하면 숨긴다.
+        self.song_detected = playing
+        self._gsmtc_seen_for_track = from_gsmtc
+        self._gsmtc_absent_since = None
         self._refresh_overlay_visibility()
         self.lines = []
         self.manual_override = manual
@@ -899,9 +894,22 @@ class BandiPC:
         self._set_status("가사 불러오는 중…")
         self._load_lyrics_async()
 
+    def _pause_and_hide(self, status: str) -> None:
+        """재생이 멈추면 시계를 멈추고 가사도 숨긴다.
+
+        예전에는 일시정지해도 자막 띠가 그대로 남아 있어, 노래를 멈춰도
+        가사가 계속 출력되는 것처럼 보였다.
+        """
+        if self.clock.playing:
+            self.clock.pause()
+        self.paused_by_source = True
+        self.song_detected = False
+        self._refresh_overlay_visibility()
+        self._set_status(status)
+
     def _reload_lyrics(self) -> None:
         if self.track is None:
-            self._set_status("먼저 곡을 감지하거나 수동으로 입력하세요.")
+            self._set_status("먼저 곡이 감지돼야 해요.")
             return
         self._set_status("가사 다시 불러오는 중…")
         self._load_lyrics_async()
@@ -943,31 +951,47 @@ class BandiPC:
     def _media_poll_loop(self) -> None:
         while True:
             try:
-                session = self.media_reader.read()
+                # 현재 세션 하나가 아니라 전체 세션을 읽는다. 배경 탭/창에서
+                # 재생 중인 세션도 포함돼 포커스 없이 감지할 수 있다.
+                sessions = self.media_reader.read_all()
             except Exception:
-                session = None  # 조회 오류로 폴링 스레드가 죽으면 안 된다
-            self.media_queue.put(session)
+                sessions = None  # 조회 오류로 폴링 스레드가 죽으면 안 된다
+            self.media_queue.put(sessions)
             # 평소엔 MEDIA_POLL_SEC 간격, 새 곡이 감지되면 깨워서 즉시 조회.
             self._media_wake.wait(MEDIA_POLL_SEC)
             self._media_wake.clear()
 
     def _drain_media_session(self) -> None:
-        session = None
+        sessions = None
         try:
             while True:
                 item = self.media_queue.get_nowait()
                 if item is not None:
-                    session = item  # 실패(None)가 직전 성공을 덮지 않게
+                    sessions = item  # 조회 실패(None)가 직전 결과를 덮지 않게.
+                    # 빈 목록([])은 "재생 중인 세션 없음"이라는 실제 정보다.
         except queue.Empty:
             pass
-        if session is None or self.manual_override or not self.auto_detect_var.get():
+        if sessions is None or self.manual_override or not self.auto_detect_var.get():
             return
-        from lyrics_core import clean_artist_name, clean_track_title
-        track = Track(title=clean_track_title(session.title),
-                      artist=clean_artist_name(session.artist),
-                      duration_sec=session.end_ms // 1000, source="media_session")
+        now = time.monotonic()
+        session = choose_media_session(sessions, self.track)
+        if session is None:
+            # 재생 중인 세션도, 현재 곡의 일시정지 세션도 없다.
+            # 현재 곡을 GSMTC로 본 적이 있으면 세션이 사라진 것이므로
+            # (탭/앱을 닫거나 재생을 멈춤) 유예 뒤 가사를 숨긴다.
+            # 본 적 없으면 창 제목 폴백 중이라 판단하지 않는다.
+            if self.track is not None and self._gsmtc_seen_for_track:
+                if self._gsmtc_absent_since is None:
+                    self._gsmtc_absent_since = now
+                elif (now - self._gsmtc_absent_since >= GSMTC_ABSENT_GRACE_SEC
+                        and (self.clock.playing or self.song_detected)):
+                    self._last_gsmtc_pause_at = now
+                    self._pause_and_hide("재생이 멈춰 가사를 숨겼어요.")
+            return
+        track = session_track(session)
         if not track.title:
             return
+        self._gsmtc_absent_since = None
         # 위치값은 PowerShell이 계산한 시점 기준이라, 전송/큐/틱 동안
         # 지난 시간만큼 더해 현재 위치로 보정한다.
         position_ms = session.effective_position_ms()
@@ -976,27 +1000,28 @@ class BandiPC:
             return  # 일시정지된 다른 곡 세션은 현재 곡을 가로채지 않는다
         if action == "start":
             self._start_track(track, position_ms=position_ms,
-                              playing=session.playing, position_known=True)
+                              playing=session.playing, position_known=True,
+                              from_gsmtc=True)
             self._set_status("실제 재생 위치로 싱크를 맞췄어요.")
             return
         # 같은 곡: 창 제목 감지로 시작했으면 첫 세션에서 무조건 맞추고,
         # 이후에는 실제 위치와 기준 이상 벌어질 때만 교정한다.
-        self.last_seen_at = time.monotonic()
-        if not self.song_detected:
-            self.song_detected = True
-            self._refresh_overlay_visibility()
+        self._gsmtc_seen_for_track = True
+        self.last_seen_at = now
         if session.playing:
             self.paused_by_source = False
+            self.paused_by_absence = False
             if not self.clock.playing and not self._manual_paused:
                 self.clock.resume()
+            if not self.song_detected:
+                self.song_detected = True
+                self._refresh_overlay_visibility()
         else:
-            # YouTube Music 창 제목은 일시정지해도 그대로라, 일시정지
-            # 판단은 GSMTC가 우선이다. 보고 시각을 남겨 창 제목 감지가
-            # 곧바로 재개해 버리지 않게 한다.
-            self._last_gsmtc_pause_at = time.monotonic()
-            self.paused_by_source = True
-            if self.clock.playing:
-                self.clock.pause()
+            # 일시정지/정지: 시계만 멈추지 말고 가사도 숨긴다.
+            # YouTube Music 창 제목은 멈춰도 그대로라, 창 제목 감지가
+            # 다시 켜지 않도록 paused_by_source를 세워 둔다.
+            self._last_gsmtc_pause_at = now
+            self._pause_and_hide("일시정지 감지 — 가사를 숨겼어요.")
         if should_seek_to_session(self.clock.raw_position_ms(), position_ms,
                                   self._awaiting_position_sync):
             self.clock.seek(position_ms)
@@ -1035,44 +1060,42 @@ class BandiPC:
                 self._start_track(detection.track)
             else:
                 self.last_seen_at = now
-                if not self.song_detected:
+                if self.paused_by_source or self.paused_by_absence:
+                    # 멈춘 뒤 재개 판단: YouTube Music 제목은 멈춰도 그대로라
+                    # 제목만으로는 재개하지 않는다 (노래를 멈춰도 가사가
+                    # 계속 나오던 원인). 재개는 GSMTC 재생 보고로만 한다.
+                    # Spotify처럼 제목이 바뀌는 소스는 제목이 증거가 된다.
+                    if (not self._manual_paused
+                            and title_resume_allowed(detection.source)):
+                        self.paused_by_source = False
+                        self.paused_by_absence = False
+                        self.clock.resume()
+                        self.song_detected = True
+                        self._refresh_overlay_visibility()
+                        self._set_status("재생 재개 감지")
+                elif not self.song_detected and self.clock.playing:
                     self.song_detected = True
                     self._refresh_overlay_visibility()
-                # GSMTC가 방금 일시정지를 보고했으면 창 제목만으로 재개하지
-                # 않는다. (제목은 일시정지해도 그대로라 재생 증거가 못 된다.
-                #  GSMTC가 죽은 경우를 위해 4초 지나면 재개를 허용한다.)
-                gsmtc_recently_paused = now - self._last_gsmtc_pause_at < 4.0
-                if ((self.paused_by_source or self.paused_by_absence)
-                        and not self._manual_paused
-                        and not gsmtc_recently_paused):
-                    self.paused_by_source = False
-                    self.paused_by_absence = False
-                    self.clock.resume()
-                    self._set_status("재생 재개 감지")
             return
 
         if detection is not None and not detection.playing:
-            # Spotify 일시정지 등: 같은 소스의 곡이 재생 중이면 시계를 멈춘다.
+            # Spotify 일시정지 등: 같은 소스의 곡이면 시계를 멈추고 가사를 숨긴다.
+            # (GSMTC로 시작한 곡은 GSMTC 보고가 우선이라 여기서 건드리지 않는다.)
             if (self.track is not None and detection.source == self.track.source
-                    and self.clock.playing):
-                self.clock.pause()
-                self.paused_by_source = True
-                self._set_status("일시정지 감지 (시계 정지)")
-            # 일시정지여도 곡이 감지된 상태이므로 자막 띠는 유지한다.
-            if self.track is not None and not self.song_detected:
-                self.song_detected = True
-                self._refresh_overlay_visibility()
+                    and (self.clock.playing or self.song_detected)):
+                self._pause_and_hide("일시정지 감지 — 가사를 숨겼어요.")
             return
 
         # 아무 창도 감지되지 않음: 음악 창을 닫은 경우 등으로 보고
-        # 일정 시간 뒤 시계를 멈춘다 (다시 나타나면 재개).
+        # 짧은 유예 뒤 시계를 멈추고 가사를 숨긴다 (다시 나타나면 재개).
+        # GSMTC로 재생이 확인되는 동안은 last_seen_at이 갱신돼 여기 걸리지 않는다.
         if (self.track is not None and self.clock.playing
                 and now - self.last_seen_at > ABSENCE_PAUSE_SEC):
             self.clock.pause()
             self.paused_by_absence = True
             self.song_detected = False
             self._refresh_overlay_visibility()
-            self._set_status("재생 창이 사라져 시계를 멈췄어요. Space로 수동 재개할 수 있어요.")
+            self._set_status("재생 창이 사라져 가사를 숨겼어요. Space로 수동 재개할 수 있어요.")
 
     # ------------------------------------------------------------------ 조작
     def _toggle_pause(self) -> None:
@@ -1100,14 +1123,6 @@ class BandiPC:
             self.clock.resume()
         self.last_seen_at = time.monotonic()
 
-    def _seek(self) -> None:
-        position = parse_time_input(self.seek_var.get())
-        if position is None:
-            self._set_status("위치는 '1:23' 형식으로 입력하세요.")
-            return
-        self.clock.seek(position)
-        self.last_seen_at = time.monotonic()
-
     def _adjust_sync(self, delta_ms: int) -> None:
         self._set_sync(self.clock.offset_ms + delta_ms)
 
@@ -1122,27 +1137,6 @@ class BandiPC:
         seconds = self.clock.offset_ms / 1000
         direction = "가사 앞당김" if seconds > 0 else "가사 늦춤" if seconds < 0 else "보정 없음"
         self.sync_var.set(f"{seconds:+.1f}초 ({direction})")
-
-    def _start_manual(self) -> None:
-        title = self.manual_title_var.get().strip()
-        artist = self.manual_artist_var.get().strip()
-        if not title:
-            self._set_status("곡 제목을 입력하세요.")
-            return
-        try:
-            duration = int(self.manual_duration_var.get().strip() or 0)
-        except ValueError:
-            duration = 0
-        self._start_track(
-            Track(title=title, artist=artist, duration_sec=max(0, duration), source="manual"),
-            manual=True,
-        )
-
-    def _resume_auto(self) -> None:
-        self.manual_override = False
-        self.auto_detect_var.set(True)
-        self._set_status("자동 감지로 복귀했어요.")
-        self._poll_detection_once()
 
     def _on_key(self, event) -> None:
         focus = self.root.focus_get()
@@ -1185,12 +1179,6 @@ class BandiPC:
             if position_text != self._last_position_text:
                 self._last_position_text = position_text
                 self.position_var.set(position_text)
-            pause_text = ("재개 (Space)" if not self.clock.playing and self.track
-                          else "일시정지 (Space)")
-            if pause_text != self._last_pause_text:
-                self._last_pause_text = pause_text
-                self.pause_button.configure(text=pause_text)
-
             index = find_active_index(self.lines, position) if self.lines else -1
             if index != self.last_line_index:
                 self.last_line_index = index
