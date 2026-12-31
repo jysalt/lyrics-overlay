@@ -27,10 +27,16 @@ jobs:
           "pyinstaller>=6,<7"
           "winrt-Windows.Media.Control>=3.2,<4"
           "winrt-Windows.Foundation>=3.2,<4"
+          "winrt-Windows.Foundation.Collections>=3.2,<4"
+          "winrt-Windows.Media>=3.2,<4"
+          "winrt-Windows.Storage.Streams>=3.2,<4"
 
       - name: Verify WinRT package import
         run: >
           python -c "import winrt.windows.foundation;
+          import winrt.windows.foundation.collections;
+          import winrt.windows.media;
+          import winrt.windows.storage.streams;
           from winrt.windows.media.control import
           GlobalSystemMediaTransportControlsSessionManager;
           print(GlobalSystemMediaTransportControlsSessionManager)"
