@@ -348,6 +348,40 @@ class MediaSessionTest(unittest.TestCase):
         s = parse_session_json('{"title":"A","artist":"","status":"Paused","position_ms":5000}')
         self.assertFalse(s.playing)
 
+    def test_effective_position_compensates_transit_delay(self):
+        from media_session import parse_session_json
+        s = parse_session_json(
+            '{"title":"A","artist":"","status":"Playing","position_ms":10000,'
+            '"now_ms":1000000}')
+        self.assertEqual(s.captured_epoch_ms, 1000000)
+        # 읽어오는 데 800ms 걸렸으면 그만큼 더한 위치가 현재 위치다
+        self.assertEqual(s.effective_position_ms(1000800), 10800)
+        # 일시정지 중에는 경과 시간을 더하지 않는다
+        paused = parse_session_json(
+            '{"title":"A","artist":"","status":"Paused","position_ms":10000,'
+            '"now_ms":1000000}')
+        self.assertEqual(paused.effective_position_ms(1000800), 10000)
+        # 타임스탬프가 없거나 비정상적이면 원래 값 그대로
+        no_ts = parse_session_json(
+            '{"title":"A","artist":"","status":"Playing","position_ms":10000}')
+        self.assertEqual(no_ts.effective_position_ms(1000800), 10000)
+        self.assertEqual(s.effective_position_ms(999000), 10000)
+        self.assertEqual(s.effective_position_ms(2000000), 10000)
+
+
+class InitialSyncTest(unittest.TestCase):
+    def test_first_gsmtc_syncs_even_small_diff(self):
+        # 창 제목 감지 지연(최대 1.2초)으로 생긴 초기 오차는
+        # 예전 1.5초 기준으로는 교정되지 않아 곡 내내 남았다.
+        import bandi_pc
+        self.assertTrue(bandi_pc.should_seek_to_session(0, 900, awaiting_sync=True))
+        self.assertTrue(bandi_pc.should_seek_to_session(5000, 5100, awaiting_sync=True))
+
+    def test_drift_threshold_after_initial_sync(self):
+        import bandi_pc
+        self.assertFalse(bandi_pc.should_seek_to_session(5000, 5300, awaiting_sync=False))
+        self.assertTrue(bandi_pc.should_seek_to_session(5000, 6000, awaiting_sync=False))
+
 
 class MediaSessionReaderTest(unittest.TestCase):
     def test_reader_safe_off_windows_and_close_idempotent(self):

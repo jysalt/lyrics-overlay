@@ -71,7 +71,10 @@ DEFAULT_CONFIG = {
 
 DETECT_INTERVAL_MS = 1200  # 창 제목 감지(백업 경로). 위치 싱크는 GSMTC가 담당
 MEDIA_POLL_SEC = 2.0  # GSMTC 실제 재생 위치 폴링
-TICK_INTERVAL_MS = 200
+# GSMTC 실제 위치와 시계가 이만큼 벌어지면 교정한다. 예전 1.5초 기준은
+# 감지 지연(최대 1.2초)으로 생긴 초기 오차를 그대로 남겨 곡 내내 틀어졌다.
+MEDIA_DRIFT_THRESHOLD_MS = 600
+TICK_INTERVAL_MS = 100  # 줄 전환 표시 지연을 줄인다 (값 바뀔 때만 갱신하므로 가볍다)
 ABSENCE_PAUSE_SEC = 15.0  # 감지 창이 사라진 지 이만큼 지나면 시계 일시정지
 
 # Windows 확장 창 스타일 (자막 오버레이 전용)
@@ -163,6 +166,18 @@ def pick_dot_font(families) -> str:
     return "TkFixedFont"
 
 
+def should_seek_to_session(clock_raw_ms: int, session_position_ms: int,
+                           awaiting_sync: bool) -> bool:
+    """GSMTC 실제 위치로 시계를 교정할지.
+
+    창 제목 감지로 시작한 곡은 시작 위치를 모르므로(감지 지연만큼 어긋남)
+    첫 GSMTC 세션에서는 차이 크기와 무관하게 무조건 맞춘다.
+    """
+    if awaiting_sync:
+        return True
+    return abs(clock_raw_ms - session_position_ms) > MEDIA_DRIFT_THRESHOLD_MS
+
+
 def same_track(a: Track | None, b: Track | None) -> bool:
     """소스가 달라도 같은 곡인지 (GSMTC vs 창 제목 감지 충돌 방지)."""
     if a is None or b is None:
@@ -188,6 +203,10 @@ class BandiPC:
         self.clock.offset_ms = int(self.config["sync_offset_ms"])
         self.generation = 0
         self.manual_override = False
+        # 창 제목 감지로 시작해 실제 위치를 아직 모르는 상태인지.
+        # 첫 GSMTC 세션이 오면 무조건 그 위치로 맞춘다.
+        self._awaiting_position_sync = False
+        self._media_wake = threading.Event()  # 새 곡 감지 시 GSMTC 즉시 조회
         self.paused_by_source = False
         self.paused_by_absence = False
         self.last_seen_at = 0.0
@@ -213,7 +232,7 @@ class BandiPC:
         threading.Thread(target=self._media_poll_loop, daemon=True,
                          name="media-poll").start()
         self.root.after(TICK_INTERVAL_MS, self._tick)
-        self.root.after(300, self._poll_detection)
+        self.root.after(0, self._poll_detection)  # 첫 감지는 바로 (초기 지연 제거)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     # ------------------------------------------------------------------ 설정
@@ -717,12 +736,21 @@ class BandiPC:
         self.status_var.set(text)
         self.last_line_index = -2
 
-    def _start_track(self, track: Track, *, manual: bool = False, position_ms: int = 0, playing: bool = True) -> None:
+    def _start_track(self, track: Track, *, manual: bool = False, position_ms: int = 0,
+                     playing: bool = True, position_known: bool = False) -> None:
         self.track = track
         self.song_detected = True
         self._refresh_overlay_visibility()
         self.lines = []
         self.manual_override = manual
+        # 창 제목 감지는 곡이 이미 시작된 뒤에야 알아채므로 position 0 가정이
+        # 감지 지연만큼 틀어진다. GSMTC 실제 위치가 오면 무조건 맞추도록
+        # 표시해 두고, 폴링 주기를 기다리지 않게 즉시 조회를 깨운다.
+        # (시계 자체는 가사 로딩과 무관하게 지금부터 돌므로 로딩 지연은
+        #  싱크에 영향을 주지 않는다.)
+        self._awaiting_position_sync = not manual and not position_known
+        if self._awaiting_position_sync:
+            self._media_wake.set()
         self.paused_by_source = False
         self.paused_by_absence = False
         self.last_seen_at = time.monotonic()
@@ -779,7 +807,9 @@ class BandiPC:
         while True:
             session = self.media_reader.read()
             self.media_queue.put(session)
-            time.sleep(MEDIA_POLL_SEC)
+            # 평소엔 MEDIA_POLL_SEC 간격, 새 곡이 감지되면 깨워서 즉시 조회.
+            self._media_wake.wait(MEDIA_POLL_SEC)
+            self._media_wake.clear()
 
     def _drain_media_session(self) -> None:
         session = None
@@ -796,23 +826,31 @@ class BandiPC:
                       duration_sec=session.end_ms // 1000, source="media_session")
         if not track.title:
             return
+        # 위치값은 PowerShell이 계산한 시점 기준이라, 전송/큐/틱 동안
+        # 지난 시간만큼 더해 현재 위치로 보정한다.
+        position_ms = session.effective_position_ms()
         if not same_track(self.track, track):
-            self._start_track(track, position_ms=session.position_ms,
-                              playing=session.playing)
+            self._start_track(track, position_ms=position_ms,
+                              playing=session.playing, position_known=True)
             self._set_status("실제 재생 위치로 싱크를 맞췄어요.")
             return
-        # 같은 곡: 실제 위치와 1.5초 이상 벌어지면 시계를 실제 위치로 교정
+        # 같은 곡: 창 제목 감지로 시작했으면 첫 세션에서 무조건 맞추고,
+        # 이후에는 실제 위치와 기준 이상 벌어질 때만 교정한다.
         self.last_seen_at = time.monotonic()
         if not self.song_detected:
             self.song_detected = True
             self._refresh_overlay_visibility()
-        if session.playing and not self.clock.playing and not self.paused_by_source:
-            self.clock.resume()
-        if not session.playing and self.clock.playing:
+        if session.playing:
+            self.paused_by_source = False
+            if not self.clock.playing:
+                self.clock.resume()
+        elif self.clock.playing:
             self.clock.pause()
             self.paused_by_source = True
-        if abs(self.clock.raw_position_ms() - session.position_ms) > 1500:
-            self.clock.seek(session.position_ms)
+        if should_seek_to_session(self.clock.raw_position_ms(), position_ms,
+                                  self._awaiting_position_sync):
+            self.clock.seek(position_ms)
+        self._awaiting_position_sync = False
 
     def _snap_to_next_line(self) -> None:
         if not self.lines:

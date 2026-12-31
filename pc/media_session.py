@@ -17,6 +17,7 @@ import json
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import dataclass
 
 _PS_FUNCTION = r"""
@@ -46,12 +47,14 @@ try {
     $age = ((Get-Date) - $timeline.LastUpdatedTime.LocalDateTime).TotalMilliseconds
     if ($age -gt 0 -and $age -lt 3600000) { $position += $age }
   }
+  $nowMs = [DateTimeOffset]::Now.ToUnixTimeMilliseconds()
   return ([pscustomobject]@{
     title = [string]$props.Title
     artist = [string]$props.Artist
     status = $status
     position_ms = [int]$position
     end_ms = [int]$timeline.EndTime.TotalMilliseconds
+    now_ms = [int64]$nowMs
   } | ConvertTo-Json -Compress)
 } catch {
   return '{}'
@@ -75,6 +78,21 @@ class MediaSession:
     playing: bool
     position_ms: int
     end_ms: int = 0
+    # position_ms를 계산한 시점(PowerShell 쪽 epoch ms). 읽어오는 동안
+    # 걸린 시간만큼 위치가 낡으므로, 사용할 때 경과분을 더해 보정한다.
+    captured_epoch_ms: int = 0
+
+    def effective_position_ms(self, now_epoch_ms: int | None = None) -> int:
+        """전송/큐/틱 지연을 보정한 현재 재생 위치."""
+        if not self.playing or self.captured_epoch_ms <= 0:
+            return self.position_ms
+        if now_epoch_ms is None:
+            now_epoch_ms = int(time.time() * 1000)
+        elapsed = now_epoch_ms - self.captured_epoch_ms
+        # 시계 이상 등으로 비정상적으로 큰 값이 나오면 보정하지 않는다.
+        if elapsed <= 0 or elapsed > 10_000:
+            return self.position_ms
+        return self.position_ms + elapsed
 
 
 def parse_session_json(text: str) -> MediaSession | None:
@@ -91,14 +109,16 @@ def parse_session_json(text: str) -> MediaSession | None:
     try:
         position = max(0, int(data.get("position_ms") or 0))
         end = max(0, int(data.get("end_ms") or 0))
+        captured = max(0, int(data.get("now_ms") or 0))
     except (TypeError, ValueError):
-        position, end = 0, 0
+        position, end, captured = 0, 0, 0
     return MediaSession(
         title=title,
         artist=str(data.get("artist") or "").strip(),
         playing=str(data.get("status") or "") == "Playing",
         position_ms=position,
         end_ms=end,
+        captured_epoch_ms=captured,
     )
 
 
