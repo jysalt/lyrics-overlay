@@ -509,6 +509,43 @@ def clamp_overlay_position(x: int, bottom: int, width: int, height: int,
             max(origin_y + height, min(int(bottom), origin_y + screen_h)))
 
 
+def enable_dpi_awareness() -> None:
+    """모니터별 DPI 배율이 달라도 좌표계가 어긋나지 않게 한다 (Tk 생성 전)."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    except Exception:
+        try:
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except Exception:
+            pass
+
+
+def move_window_win32(win, x: int, y: int, width: int, height: int) -> bool:
+    """geometry 문자열 대신 SetWindowPos로 배치한다.
+
+    음수 좌표를 geometry로 넘기면(+-500) Tk가 오른쪽 끝 기준 오프셋으로
+    해석해 보조 모니터로 넘길 때 주 모니터로 튀는 문제가 있다.
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetAncestor(win.winfo_id(), 2)  # GA_ROOT
+        if not hwnd:
+            return False
+        # SWP_NOZORDER | SWP_NOACTIVATE
+        return bool(user32.SetWindowPos(hwnd, 0, int(x), int(y),
+                                        int(width), int(height), 0x0004 | 0x0010))
+    except Exception:
+        return False
+
+
 def virtual_screen_bounds(fallback_w: int, fallback_h: int) -> tuple[int, int, int, int]:
     """가상 화면 (origin_x, origin_y, 너비, 높이). 실패하면 주 모니터 기준."""
     if sys.platform == "win32":
@@ -1161,10 +1198,14 @@ class BandiPC:
             self.overlay_x, self.overlay_bottom, self.overlay_width,
             height, screen_w, screen_h, origin_x, origin_y)
         self.overlay_x, self.overlay_bottom = x, bottom
-        # 음수 좌표(주 모니터 왼쪽/위 보조 모니터)도 "+-1920" 형태로 넘긴다.
-        geometry = f"{self.overlay_width}x{height}{x:+d}{bottom - height:+d}"
-        self.overlay_bg.geometry(geometry)  # 배경/글자 창 위치·크기 동기화
-        self.overlay.geometry(geometry)
+        # 음수 좌표는 geometry 문자열로 넘기면 Tk가 오프셋으로 해석해
+        # 주 모니터로 튀므로, Windows에서는 SetWindowPos로 직접 배치한다.
+        top = bottom - height
+        if not (move_window_win32(self.overlay_bg, x, top, self.overlay_width, height)
+                and move_window_win32(self.overlay, x, top, self.overlay_width, height)):
+            geometry = f"{self.overlay_width}x{height}{x:+d}{top:+d}"
+            self.overlay_bg.geometry(geometry)
+            self.overlay.geometry(geometry)
         # 드래그 중에는 매 움직임마다 글자 창을 다시 올리지 않는다.
         # (Windows에서 implicit grab 중인 창 위로 다른 창을 올리면
         #  모션 이벤트가 끊길 수 있어, 순서는 드래그 시작/끝에만 맞춘다.)
@@ -1972,6 +2013,7 @@ def main(argv: list[str]) -> int:
         print(f"data dir={default_data_dir()}")
         print(f"gemini key from env={'yes' if os.environ.get('GEMINI_API_KEY') else 'no'}")
         return 0
+    enable_dpi_awareness()
     try:
         root = tk.Tk()
     except tk.TclError as exc:
